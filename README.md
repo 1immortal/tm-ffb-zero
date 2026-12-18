@@ -47,7 +47,7 @@ Raw HID (`0x60`) commands are **only** sent to USB PIDs verified against the ope
 
 ## Quick Start (Windows)
 
-1. Download `TM-FFB-Zero-v1.0.0-win64.zip` from the [Releases](../../releases) page and extract `TM-FFB-Zero.exe`.
+1. Download `TM-FFB-Zero-v1.0.1-win64.zip` from the [Releases](../../releases) page and extract `TM-FFB-Zero.exe`.
 2. Connect your Thrustmaster wheel in **PC mode** and let it finish its startup calibration.
 3. Run `TM-FFB-Zero.exe` (no installation required).
    - **Windows SmartScreen note:** Because this is an unsigned open-source community binary, Windows Defender SmartScreen may show a warning on first run. Click **More info → Run anyway** (or build it yourself from source below).

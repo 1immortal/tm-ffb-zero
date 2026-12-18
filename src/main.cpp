@@ -145,6 +145,7 @@ struct AppState {
     HWND btnDiag = nullptr;
     HWND btnClear = nullptr;
     HWND editLog = nullptr;
+    HWND tooltip = nullptr;
 
     int dpi = 96;
     bool comInitialized = false;
@@ -841,7 +842,7 @@ void ActionRestoreNormalFfb() {
 
 void ActionCopyDiagnostics() {
     std::ostringstream diag;
-    diag << "=== TM FFB ZERO v1.0.0 DIAGNOSTICS (VID 0x044F ONLY) ===\r\n";
+    diag << "=== TM FFB ZERO v1.0.1 DIAGNOSTICS (VID 0x044F ONLY) ===\r\n";
     diag << "DirectInput Thrustmaster devices: " << gApp.devices.size() << "\r\n";
 
     for (size_t i = 0; i < gApp.devices.size(); ++i) {
@@ -1309,6 +1310,56 @@ HWND CreateOwnerBtn(HWND parent, const char* text, int id, int x, int y, int w, 
     return btn;
 }
 
+void AddTooltip(HWND tool, const char* text) {
+    if (!gApp.tooltip || !tool) return;
+    TOOLINFOA ti{};
+    ti.cbSize = sizeof(ti);
+    ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+    ti.hwnd = GetParent(tool);
+    ti.uId = reinterpret_cast<UINT_PTR>(tool);
+    ti.lpszText = const_cast<char*>(text);
+    SendMessageA(gApp.tooltip, TTM_ADDTOOLA, 0, reinterpret_cast<LPARAM>(&ti));
+}
+
+void CreateTooltips(HWND hwnd) {
+    gApp.tooltip = CreateWindowExA(
+        WS_EX_TOPMOST, TOOLTIPS_CLASSA, nullptr,
+        WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+        CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+        hwnd, nullptr, GetModuleHandleA(nullptr), nullptr);
+    if (!gApp.tooltip) return;
+
+    SetWindowPos(gApp.tooltip, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SendMessageA(gApp.tooltip, TTM_SETMAXTIPWIDTH, 0, S(340));
+    SendMessageA(gApp.tooltip, TTM_SETDELAYTIME, TTDT_INITIAL, 350);
+    SendMessageA(gApp.tooltip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 15000);
+
+    AddTooltip(gApp.comboDevice,
+        "Lists only detected Thrustmaster wheels (VID 0x044F). "
+        "Other gamepads and controllers are ignored.");
+    AddTooltip(gApp.btnRescan,
+        "Re-scans USB/DirectInput for newly connected or power-cycled Thrustmaster wheels.");
+    AddTooltip(gApp.btnRawHid,
+        "Sends Thrustmaster's native vendor HID commands (Report 0x60) directly to the wheel firmware "
+        "to set global gain and the auto-center spring to 0%, without holding DirectInput open. "
+        "Best option for all games on supported models (T248/T248X, T300RS, TX, TS-PC, TS-XW).");
+    AddTooltip(gApp.btnDiOnce,
+        "Opens the wheel via DirectInput, turns auto-center off, sets FFB gain to 0%, stops active effects, "
+        "turns motor actuators off, then releases the wheel so any game can open it normally.");
+    AddTooltip(gApp.btnDiHold,
+        "Kills FFB via DirectInput and keeps an exclusive background lock active while you play. "
+        "Blocks games from taking FFB control; works best with games/mappers (like x360ce) that read "
+        "steering non-exclusively. Click again to release.");
+    AddTooltip(gApp.btnRestore,
+        "Resets the DirectInput FFB state, re-enables motor actuators, sets gain back to 100%, "
+        "and turns auto-center back on.");
+    AddTooltip(gApp.btnDiag,
+        "Prints full DirectInput capabilities, current gain/autocenter settings, and all Thrustmaster "
+        "HID interfaces to the log and copies everything to your clipboard for troubleshooting.");
+    AddTooltip(gApp.btnClear, "Clears the telemetry log.");
+}
+
 void CreateChildControls(HWND hwnd) {
     RECT client{};
     GetClientRect(hwnd, &client);
@@ -1378,6 +1429,8 @@ void CreateChildControls(HWND hwnd) {
         hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_LOG)),
         GetModuleHandleA(nullptr), nullptr);
     SendMessageA(gApp.editLog, WM_SETFONT, reinterpret_cast<WPARAM>(gApp.fontMono), TRUE);
+
+    CreateTooltips(hwnd);
 }
 
 LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1395,7 +1448,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (FAILED(hr) || !gApp.di) {
                 AppendLog("ERROR: DirectInput8Create failed: " + FormatHr(hr));
             } else {
-                AppendLog("TM FFB ZERO v1.0.0 ready (Unofficial community tool — not affiliated with Thrustmaster).");
+                AppendLog("TM FFB ZERO v1.0.1 ready (Unofficial community tool — not affiliated with Thrustmaster).");
                 RefreshDeviceList(true);
             }
             return 0;
@@ -1497,7 +1550,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
 
     INITCOMMONCONTROLSEX icc{};
     icc.dwSize = sizeof(icc);
-    icc.dwICC = ICC_STANDARD_CLASSES;
+    icc.dwICC = ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES;
     InitCommonControlsEx(&icc);
 
     const char* kClassName = "TMFFBZeroMainWindow";
