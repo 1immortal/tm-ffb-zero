@@ -39,7 +39,7 @@ namespace {
 
 constexpr uint16_t kVidThrustmaster = 0x044F;
 constexpr int kAppIconId = 101;
-constexpr const char* kAppVersion = "v2.2.2";
+constexpr const char* kAppVersion = "v2.2.3";
 using tmscanner::GamePreset;
 
 constexpr UINT WM_TRAYICON = WM_APP + 1;
