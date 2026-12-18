@@ -1,4 +1,4 @@
-// TM FFB ZERO v2.2.0 \x97 Unofficial Force Feedback Killswitch for Thrustmaster Wheels
+// TM FFB ZERO v2.2.1 \x97 Unofficial Force Feedback Killswitch for Thrustmaster Wheels
 // UNOFFICIAL COMMUNITY TOOL \x97 Not affiliated with, endorsed by, or connected to
 // Thrustmaster (Guillemot Corporation).
 //
@@ -39,7 +39,7 @@ namespace {
 
 constexpr uint16_t kVidThrustmaster = 0x044F;
 constexpr int kAppIconId = 101;
-constexpr const char* kAppVersion = "v2.2.0";
+constexpr const char* kAppVersion = "v2.2.1";
 using tmscanner::GamePreset;
 
 constexpr UINT WM_TRAYICON = WM_APP + 1;
@@ -1117,10 +1117,176 @@ void ActionToggleFfbShortcut(const char* source) {
     }
 }
 
+
+// -----------------------------------------------------------------------------
+// Issue reporting helpers: runtime state, active game, failure extraction
+std::string CurrentHotkeyText();
+// -----------------------------------------------------------------------------
+
+std::string WindowsVersionString() {
+    using RtlGetVersionFn = LONG(WINAPI*)(PRTL_OSVERSIONINFOW);
+    OSVERSIONINFOW vi{};
+    vi.dwOSVersionInfoSize = sizeof(vi);
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    auto fn = nt ? reinterpret_cast<RtlGetVersionFn>(reinterpret_cast<void*>(GetProcAddress(nt, "RtlGetVersion"))) : nullptr;
+    if (!fn || fn(&vi) != 0) return "Windows (version unknown)";
+    std::string name = "Windows";
+    if (vi.dwMajorVersion == 10 && vi.dwMinorVersion == 0) name = vi.dwBuildNumber >= 22000 ? "Windows 11" : "Windows 10";
+    else if (vi.dwMajorVersion == 6 && vi.dwMinorVersion == 3) name = "Windows 8.1";
+    else if (vi.dwMajorVersion == 6 && vi.dwMinorVersion == 2) name = "Windows 8";
+    else if (vi.dwMajorVersion == 6 && vi.dwMinorVersion == 1) name = "Windows 7";
+    std::ostringstream oss;
+    oss << name << " (" << vi.dwMajorVersion << "." << vi.dwMinorVersion << " build " << vi.dwBuildNumber << ")";
+    return oss.str();
+}
+
+const char* PresetModeName(int mode) {
+    return mode == 1 ? "DirectInput" : "Raw HID";
+}
+
+struct ActiveGameInfo {
+    int presetIdx = -1;
+    std::string unconfiguredName;
+    std::string unconfiguredExe;
+};
+
+// Live snapshot of running processes (taken when diagnostics/report runs).
+ActiveGameInfo DetectActiveGame() {
+    ActiveGameInfo info;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return info;
+    std::vector<std::string> running;
+    PROCESSENTRY32 pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32First(snap, &pe)) {
+        do { running.push_back(ToLowerAscii(pe.szExeFile)); } while (Process32Next(snap, &pe));
+    }
+    CloseHandle(snap);
+
+    for (size_t i = 0; i < gApp.cfg.presets.size() && info.presetIdx < 0; ++i) {
+        std::string target = ToLowerAscii(gApp.cfg.presets[i].exe);
+        for (const auto& r : running) {
+            if (r == target) { info.presetIdx = static_cast<int>(i); break; }
+        }
+    }
+    for (const auto& r : running) {
+        bool configured = false;
+        for (const auto& gp : gApp.cfg.presets) {
+            if (ToLowerAscii(gp.exe) == r) { configured = true; break; }
+        }
+        if (configured) continue;
+        for (const auto& c : tmscanner::kDrivingGameCatalog) {
+            if (r == c.exeLower) {
+                info.unconfiguredName = c.displayName;
+                info.unconfiguredExe = r;
+                return info;
+            }
+        }
+    }
+    return info;
+}
+
+std::string BuildActiveGameSection() {
+    ActiveGameInfo info = DetectActiveGame();
+    std::ostringstream oss;
+    oss << "Active Game & Preset:\r\n";
+    if (info.presetIdx >= 0) {
+        const auto& gp = gApp.cfg.presets[static_cast<size_t>(info.presetIdx)];
+        oss << "  Active Game: " << gp.name << " (" << gp.exe << ") \x97 Preset: FFB " << gp.gainPct
+            << "%, AC " << gp.autocenterPct << "%, Mode " << PresetModeName(gp.mode) << "\r\n";
+    } else {
+        oss << "  Active Game: None detected running\r\n";
+    }
+    if (!info.unconfiguredExe.empty()) {
+        oss << "  Detected unconfigured driving game: " << info.unconfiguredName << " (" << info.unconfiguredExe << ")\r\n";
+    }
+    if (gApp.watchedGameRunning && !gApp.activeGameName.empty()) {
+        oss << "  Watcher last applied preset for: " << gApp.activeGameName << "\r\n";
+    }
+    oss << "Configured Game Profiles (" << gApp.cfg.presets.size() << "):\r\n";
+    for (const auto& gp : gApp.cfg.presets) {
+        oss << "  - " << gp.name << " (" << gp.exe << "): FFB " << gp.gainPct << "%, AC " << gp.autocenterPct
+            << "%, Mode " << PresetModeName(gp.mode) << "\r\n";
+    }
+    return oss.str();
+}
+
+std::string BuildRuntimeStateSection() {
+    const DeviceInfo* sel = CurrentDevice();
+    std::ostringstream oss;
+    oss << "App & Wheel Runtime State:\r\n";
+    oss << "  App version: " << kAppVersion << "\r\n";
+    oss << "  Windows: " << WindowsVersionString() << "\r\n";
+    oss << "  Selected wheel: " << (sel ? (std::string(sel->inst.tszProductName) + " (044F:" + Hex16(sel->pid) + ")") : std::string("none")) << "\r\n";
+    oss << "  Main-window sliders: FFB Gain " << gApp.cfg.customGain << "%, Auto-Center " << gApp.cfg.customAutocenter << "%\r\n";
+    oss << "  Background Hold active: " << (gApp.heldDev != nullptr ? "Yes" : "No")
+        << (gApp.heldDev ? (" (" + gApp.heldDevName + ")") : std::string()) << "\r\n";
+    oss << "  FFB Killed state: " << (gApp.ffbCurrentlyKilled ? "Yes (0%)" : "No") << "\r\n";
+    oss << "  Game Watcher: " << (gApp.cfg.watcherEnabled ? "Enabled" : "Disabled")
+        << ", Auto-restore on exit: " << (gApp.cfg.watcherAutoRestore ? "Yes" : "No") << "\r\n";
+    oss << "  Hotkey: " << (gApp.cfg.hotkeyEnabled ? "Enabled" : "Disabled") << ", combo " << CurrentHotkeyText()
+        << (gApp.cfg.hotkeyEnabled && !gApp.hotkeyRegistered ? " (NOT registered)" : "") << "\r\n";
+    oss << "  Auto-apply on start / USB plug-in: " << (gApp.cfg.autoApplyOnConnect ? "Enabled" : "Disabled") << "\r\n";
+    return oss.str();
+}
+
+std::vector<std::string> SplitLogLines(const std::string& logText) {
+    std::vector<std::string> lines;
+    std::istringstream iss(logText);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(line);
+    }
+    while (!lines.empty() && TrimAscii(lines.back()).empty()) lines.pop_back();
+    return lines;
+}
+
+bool IsFailureLogLine(const std::string& line) {
+    std::string l = ToLowerAscii(line);
+    return l.find("[fail]") != std::string::npos || l.find("[!]") != std::string::npos ||
+           l.find("failed") != std::string::npos || l.find("failure") != std::string::npos ||
+           l.find("error") != std::string::npos || l.find("0x8") != std::string::npos;
+}
+
+std::string ExtractFailureLines(const std::string& logText, size_t maxLines = 25) {
+    std::vector<std::string> hits;
+    for (const auto& line : SplitLogLines(logText)) {
+        if (IsFailureLogLine(line)) hits.push_back(line);
+    }
+    std::ostringstream oss;
+    if (hits.empty()) {
+        oss << "(no failure or warning lines found in the telemetry log)";
+        return oss.str();
+    }
+    size_t start = hits.size() > maxLines ? hits.size() - maxLines : 0;
+    if (start > 0) oss << "... (" << start << " earlier failure line(s) omitted; full log in clipboard)\n";
+    for (size_t i = start; i < hits.size(); ++i) oss << hits[i] << (i + 1 < hits.size() ? "\n" : "");
+    return oss.str();
+}
+
+std::string RecentTelemetryLines(const std::string& logText, size_t count = 18) {
+    auto lines = SplitLogLines(logText);
+    if (lines.empty()) return "(telemetry log is empty)";
+    size_t start = lines.size() > count ? lines.size() - count : 0;
+    std::ostringstream oss;
+    if (start > 0) oss << "... (" << start << " earlier line(s) omitted; full log in clipboard)\n";
+    for (size_t i = start; i < lines.size(); ++i) oss << lines[i] << (i + 1 < lines.size() ? "\n" : "");
+    return oss.str();
+}
+
+std::string StripCr(const std::string& s) {
+    std::string out;
+    for (char c : s) if (c != '\r') out.push_back(c);
+    return out;
+}
+
 std::string BuildDiagnosticsText() {
     std::ostringstream diag;
     diag << "=== TM FFB ZERO " << kAppVersion << " DIAGNOSTICS (VID 0x044F ONLY) ===\r\n";
     diag << "Config file: " << gApp.configPath << "\r\n";
+    diag << "\r\n" << BuildRuntimeStateSection();
+    diag << "\r\n" << BuildActiveGameSection() << "\r\n";
     diag << "DirectInput Thrustmaster devices: " << gApp.devices.size() << "\r\n";
 
     for (size_t i = 0; i < gApp.devices.size(); ++i) {
@@ -1243,51 +1409,77 @@ void ActionReportIssue() {
     if (!logText.empty()) full += "\r\n\r\n=== TELEMETRY LOG ===\r\n" + logText;
     bool copied = CopyTextToClipboard(gApp.hwnd, full);
 
-    const std::string title = std::string("TM FFB ZERO ") + kAppVersion + " issue: " + wheel;
-    const std::string intro =
-        std::string("**App version:** ") + kAppVersion + "\n"
-        "**Wheel:** " + wheel + "\n\n"
-        "### What happened?\n\n"
-        "_Describe the problem here (what you clicked, what you expected, what the wheel did)._\n\n"
-        "### Diagnostics\n\n";
-    const std::string outro = "\n\n---\n_UNOFFICIAL community tool, not affiliated with Thrustmaster._\n";
-    const std::string truncNote =
-        "\n\n_[Truncated: the full diagnostics and telemetry log were copied to your clipboard"
-        " \x97 paste them here (Ctrl+V).]_";
+    ActiveGameInfo active = DetectActiveGame();
+    std::string gameShort = "None detected running";
+    if (active.presetIdx >= 0) {
+        const auto& gp = gApp.cfg.presets[static_cast<size_t>(active.presetIdx)];
+        gameShort = gp.name + " (" + gp.exe + ")";
+    } else if (!active.unconfiguredExe.empty()) {
+        gameShort = active.unconfiguredName + " (" + active.unconfiguredExe + ", unconfigured)";
+    }
 
+    const std::string title = std::string("TM FFB ZERO ") + kAppVersion + " issue: " + wheel +
+                              (gameShort == "None detected running" ? std::string() : (" / " + gameShort));
     const std::string prefix = "https://github.com/1immortal/tm-ffb-zero/issues/new?title=" +
                                PercentEncode(AnsiToUtf8(title)) + "&body=";
 
-    std::string details = AnsiToUtf8(diag);
-    std::string norm;
-    for (char c : details) if (c != '\r') norm.push_back(c);
-    details.swap(norm);
-
+    // Sections in priority order: header -> failures -> recent telemetry -> diagnostics.
+    std::string header =
+        std::string("**App version:** ") + kAppVersion + "\n"
+        "**Windows:** " + WindowsVersionString() + "\n"
+        "**Wheel:** " + wheel + "\n"
+        "**Active game:** " + gameShort + "\n\n"
+        "### What happened?\n\n"
+        "_Describe the problem here (what you clicked, what you expected, what the wheel did)._\n\n" +
+        StripCr(BuildActiveGameSection()) + "\n" +
+        StripCr(BuildRuntimeStateSection());
+    std::string failures = ExtractFailureLines(logText);
+    std::string recent = RecentTelemetryLines(logText, 18);
+    std::string details = StripCr(diag);
     const std::string fence(3, static_cast<char>(96));
-    auto buildBody = [&](const std::string& d, bool truncated) {
-        return intro + fence + "text\n" + d + "\n" + fence + (truncated ? truncNote : std::string()) + outro;
+    const std::string outro = "\n\n---\n_UNOFFICIAL community tool, not affiliated with Thrustmaster._\n";
+    const std::string truncNote =
+        "\n_[Truncated: the full diagnostics, game profiles and telemetry log were copied to your clipboard"
+        " \x97 paste them here (Ctrl+V).]_";
+
+    auto buildBody = [&]() {
+        std::string b = header + "\n### Failure / Error Log\n\n" + fence + "text\n" + failures + "\n" + fence + "\n";
+        if (!recent.empty()) b += "\n### Recent Telemetry (last lines)\n\n" + fence + "text\n" + recent + "\n" + fence + "\n";
+        if (!details.empty()) b += "\n### Diagnostics\n\n" + fence + "text\n" + details + "\n" + fence + "\n";
+        return b;
+    };
+    auto urlFor = [&](const std::string& body, bool truncated) {
+        return prefix + PercentEncode(body + (truncated ? truncNote : std::string()) + outro);
     };
 
-    std::string url = prefix + PercentEncode(buildBody(details, false));
+    std::string url = urlFor(buildBody(), false);
     bool truncated = false;
-    if (url.size() > kMaxIssueUrlLength) {
-        truncated = true;
-        size_t keep = details.size();
-        while (keep > 0) {
-            keep = keep > 40 ? keep - 40 : 0;
-            while (keep > 0 && (static_cast<unsigned char>(details[keep]) & 0xC0) == 0x80) --keep;
-            url = prefix + PercentEncode(buildBody(details.substr(0, keep), true));
-            if (url.size() <= kMaxIssueUrlLength) break;
+    auto shrinkBottom = [&](std::string& section) {
+        while (url.size() > kMaxIssueUrlLength && !section.empty()) {
+            truncated = true;
+            size_t keep = section.size() > 60 ? section.size() - 60 : 0;
+            // Prefer cutting at a line boundary.
+            size_t nl = section.rfind('\n', keep);
+            if (nl != std::string::npos && nl > 0) keep = nl;
+            while (keep > 0 && (static_cast<unsigned char>(section[keep]) & 0xC0) == 0x80) --keep;
+            section.resize(keep);
+            url = urlFor(buildBody(), true);
         }
-    }
+    };
+    // Drop from the bottom first: diagnostics, then recent telemetry, then failures, then header.
+    shrinkBottom(details);
+    shrinkBottom(recent);
+    shrinkBottom(failures);
+    shrinkBottom(header);
 
     std::ostringstream log;
     log << "--- REPORT ISSUE ---\n"
         << "  Wheel: " << wheel << "\n"
-        << "  Full diagnostics" << (logText.empty() ? "" : " + telemetry log")
+        << "  Active game: " << gameShort << "\n"
+        << "  Full diagnostics + game profiles" << (logText.empty() ? "" : " + telemetry log")
         << (copied ? " copied to clipboard." : ": [!] could not open clipboard.") << "\n"
         << "  Issue URL length: " << url.size() << " chars"
-        << (truncated ? " (truncated in URL; full text in clipboard)" : "") << "\n";
+        << (truncated ? " (truncated from the bottom in URL; full text in clipboard)" : "") << "\n";
 
     HINSTANCE res = ShellExecuteA(gApp.hwnd, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     INT_PTR code = reinterpret_cast<INT_PTR>(res);
@@ -2473,7 +2665,8 @@ void CreateTooltips(HWND hwnd) {
         "HID interfaces to the log and copies everything to your clipboard for troubleshooting.");
     AddTooltip(gApp.btnReport,
         "Opens a pre-filled GitHub issue on 1immortal/tm-ffb-zero in your browser with your wheel info, "
-        "app version, and diagnostics. Also copies full diagnostics to your clipboard.");
+        "app version, the active game and its preset, configured game profiles, runtime state, failure/error "
+        "log lines, recent telemetry, and diagnostics. Also copies the full diagnostics and telemetry log to your clipboard.");
     AddTooltip(gApp.sliderGain,
         "Custom global Force Feedback gain (0% to 100%) sent via Raw HID Report 0x60. "
         "Lets you go below the official Thrustmaster 20% minimum (e.g. 5% or 10%).");

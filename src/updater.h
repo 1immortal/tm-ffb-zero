@@ -11,7 +11,7 @@
 
 namespace tmupdate {
 
-constexpr const wchar_t* kUpdateUserAgent = L"TM-FFB-Zero/2.2.0";
+constexpr const wchar_t* kUpdateUserAgent = L"TM-FFB-Zero/2.2.1";
 constexpr const wchar_t* kReleasesPage = L"https://github.com/1immortal/tm-ffb-zero/releases";
 
 struct ReleaseInfo {

@@ -9,7 +9,7 @@ Unicode true
 !include "FileFunc.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "2.2.0"
+  !define APP_VERSION "2.2.1"
 !endif
 
 !define APP_NAME "TM FFB ZERO"
