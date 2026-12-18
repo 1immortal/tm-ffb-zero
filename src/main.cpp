@@ -1,5 +1,5 @@
-// TM FFB ZERO — Unofficial Force Feedback Killswitch for Thrustmaster Wheels
-// UNOFFICIAL COMMUNITY TOOL — Not affiliated with, endorsed by, or connected to
+// TM FFB ZERO \x97 Unofficial Force Feedback Killswitch for Thrustmaster Wheels
+// UNOFFICIAL COMMUNITY TOOL \x97 Not affiliated with, endorsed by, or connected to
 // Thrustmaster (Guillemot Corporation).
 //
 // Build (MinGW-w64): make
@@ -85,7 +85,7 @@ constexpr std::array<KnownWheelSpec, 14> kKnownThrustmasterPids = {{
     { 0xB669, "TX Racing Wheel (PC Mode)",    true,  64 },
     { 0xB689, "TS-PC Racer",                  true,  64 },
     { 0xB692, "TS-XW Racer (PC Mode)",        true,  64 },
-    // Other known Thrustmaster wheels (DirectInput FFB Off only — different/unverified HID)
+    // Other known Thrustmaster wheels (DirectInput FFB Off only \x97 different/unverified HID)
     { 0xB677, "T150 (PC Mode)",               false,  0 },
     { 0xB67F, "TMX (PC Mode)",                false,  0 },
     { 0xB65E, "T500RS",                       false,  0 },
@@ -351,7 +351,7 @@ BOOL CALLBACK EnumThrustmasterCallback(const DIDEVICEINSTANCEA* pdidInstance, VO
     uint16_t vid = static_cast<uint16_t>(pdidInstance->guidProduct.Data1 & 0xFFFFu);
     uint16_t pid = static_cast<uint16_t>((pdidInstance->guidProduct.Data1 >> 16) & 0xFFFFu);
 
-    // Strictly Thrustmaster (VID 0x044F) only — ignore all other manufacturers.
+    // Strictly Thrustmaster (VID 0x044F) only \x97 ignore all other manufacturers.
     if (vid != kVidThrustmaster) {
         return DIENUM_CONTINUE;
     }
@@ -501,7 +501,7 @@ void ReleaseHeldLock(bool quiet = false) {
     if (!quiet) {
         std::ostringstream oss;
         oss << "Released background FFB lock on \"" << gApp.heldDevName
-            << "\" — Unacquire: " << FormatHr(hrU);
+            << "\" \x97 Unacquire: " << FormatHr(hrU);
         AppendLog(oss.str());
     }
     gApp.heldDevName.clear();
@@ -522,7 +522,7 @@ void RefreshDeviceList(bool logResult) {
     if (gApp.devices.empty()) {
         gApp.selectedIdx = -1;
         SendMessageA(gApp.comboDevice, CB_ADDSTRING, 0,
-                     reinterpret_cast<LPARAM>("No Thrustmaster wheel (VID 0x044F) detected — connect & click Rescan"));
+                     reinterpret_cast<LPARAM>("No Thrustmaster wheel (VID 0x044F) detected \x97 connect & click Rescan"));
         SendMessageA(gApp.comboDevice, CB_SETCURSEL, 0, 0);
         if (!gApp.heldDev) SetStatus(StatusState::NoWheel);
         if (logResult) {
@@ -536,9 +536,9 @@ void RefreshDeviceList(bool logResult) {
             std::ostringstream label;
             label << d.inst.tszProductName << "  [044F:" << Hex16(d.pid) << "]";
             if (spec && spec->rawHid0x60Supported) {
-                label << "  •  Raw HID + DI";
+                label << "  \x95  Raw HID + DI";
             } else {
-                label << "  •  DirectInput";
+                label << "  \x95  DirectInput";
             }
             SendMessageA(gApp.comboDevice, CB_ADDSTRING, 0,
                          reinterpret_cast<LPARAM>(label.str().c_str()));
@@ -581,7 +581,7 @@ void ActionRawHidKill() {
         log << "Target: " << spec->modelName << " [044F:" << Hex16(sel->pid)
             << "], Report 0x60 (" << spec->rawHidReportBytes << " bytes)\n";
     } else {
-        log << "No DirectInput wheel selected — scanning all VID 0x044F HID interfaces for verified hid-tmff2 PIDs...\n";
+        log << "No DirectInput wheel selected \x97 scanning all VID 0x044F HID interfaces for verified hid-tmff2 PIDs...\n";
     }
 
     auto hids = EnumerateThrustmasterHid();
@@ -654,7 +654,7 @@ void ActionRawHidKill() {
 
     if (attempted == 0) {
         log << "No matching verified Thrustmaster HID interface with the expected output report length was exposed.\n"
-            << "Thrustmaster's Windows driver may filter vendor HID — click COPY DIAGNOSTICS to inspect, or use DirectInput mode.";
+            << "Thrustmaster's Windows driver may filter vendor HID \x97 click COPY DIAGNOSTICS to inspect, or use DirectInput mode.";
     } else if (succeeded > 0 && !gApp.heldDev) {
         SetStatus(StatusState::FfbOff);
     }
@@ -842,7 +842,7 @@ void ActionRestoreNormalFfb() {
 
 void ActionCopyDiagnostics() {
     std::ostringstream diag;
-    diag << "=== TM FFB ZERO v1.0.1 DIAGNOSTICS (VID 0x044F ONLY) ===\r\n";
+    diag << "=== TM FFB ZERO v1.0.2 DIAGNOSTICS (VID 0x044F ONLY) ===\r\n";
     diag << "DirectInput Thrustmaster devices: " << gApp.devices.size() << "\r\n";
 
     for (size_t i = 0; i < gApp.devices.size(); ++i) {
@@ -1211,8 +1211,8 @@ void PaintMainWindow(HWND hwnd, HDC hdcScreen) {
         const auto* spec = LookupKnownPid(sel->pid);
         std::ostringstream info;
         info << "PID 0x" << Hex16(sel->pid) << " (" << (spec ? spec->modelName : "Generic Thrustmaster") << ")"
-             << "   •   DirectInput FFB: " << (sel->hasFfb ? "YES" : "NO")
-             << "   •   Raw HID 0x60: " << ((spec && spec->rawHid0x60Supported) ? "VERIFIED" : "NOT VERIFIED (use DirectInput)");
+             << "   \x95   DirectInput FFB: " << (sel->hasFfb ? "YES" : "NO")
+             << "   \x95   Raw HID 0x60: " << ((spec && spec->rawHid0x60Supported) ? "VERIFIED" : "NOT VERIFIED (use DirectInput)");
         SetTextColor(hdc, (spec && spec->rawHid0x60Supported) ? kColGreen : kColTextSilver);
         std::string s = info.str();
         RECT ir{pad + S(14), S(168), pad + cardW - S(14), S(188)};
@@ -1246,7 +1246,7 @@ void PaintMainWindow(HWND hwnd, HDC hdcScreen) {
 
     SelectObject(hdc, gApp.fontSmall);
     SetTextColor(hdc, kColTextMuted);
-    const char* disc = "UNOFFICIAL COMMUNITY TOOL — Not affiliated with, endorsed by, or connected to Thrustmaster (Guillemot Corporation).";
+    const char* disc = "UNOFFICIAL COMMUNITY TOOL \x97 Not affiliated with, endorsed by, or connected to Thrustmaster (Guillemot Corporation).";
     DrawTextA(hdc, disc, -1, &footRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     SelectObject(hdc, oldFont);
@@ -1333,7 +1333,7 @@ void CreateTooltips(HWND hwnd) {
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     SendMessageA(gApp.tooltip, TTM_SETMAXTIPWIDTH, 0, S(340));
     SendMessageA(gApp.tooltip, TTM_SETDELAYTIME, TTDT_INITIAL, 350);
-    SendMessageA(gApp.tooltip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 15000);
+    SendMessageA(gApp.tooltip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 32767);
 
     AddTooltip(gApp.comboDevice,
         "Lists only detected Thrustmaster wheels (VID 0x044F). "
@@ -1392,14 +1392,14 @@ void CreateChildControls(HWND hwnd) {
     int btnY1 = S(240);
     int btnH1 = S(38);
     gApp.btnRawHid = CreateOwnerBtn(
-        hwnd, "KILL FFB — RAW HID (0%)   •   ALL GAMES, NO LOCK", IDC_BTN_RAWHID,
+        hwnd, "KILL FFB \x97 RAW HID (0%)   \x95   ALL GAMES, NO LOCK", IDC_BTN_RAWHID,
         innerX, btnY1, innerW, btnH1);
 
     int halfW = (innerW - gap) / 2;
     int btnY2 = btnY1 + btnH1 + S(10);
     int btnH2 = S(34);
     gApp.btnDiOnce = CreateOwnerBtn(
-        hwnd, "KILL FFB — DIRECTINPUT ONE-SHOT", IDC_BTN_DI_ONCE,
+        hwnd, "KILL FFB \x97 DIRECTINPUT ONE-SHOT", IDC_BTN_DI_ONCE,
         innerX, btnY2, halfW, btnH2);
     gApp.btnDiHold = CreateOwnerBtn(
         hwnd, "HOLD FFB OFF (BACKGROUND)", IDC_BTN_DI_HOLD,
@@ -1448,7 +1448,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (FAILED(hr) || !gApp.di) {
                 AppendLog("ERROR: DirectInput8Create failed: " + FormatHr(hr));
             } else {
-                AppendLog("TM FFB ZERO v1.0.1 ready (Unofficial community tool — not affiliated with Thrustmaster).");
+                AppendLog("TM FFB ZERO v1.0.2 ready (Unofficial community tool \x97 not affiliated with Thrustmaster).");
                 RefreshDeviceList(true);
             }
             return 0;
@@ -1586,7 +1586,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
     int posY = work.top + ((work.bottom - work.top) - winH) / 2;
 
     HWND hwnd = CreateWindowExA(
-        0, kClassName, "TM FFB ZERO — Unofficial Thrustmaster FFB Killswitch",
+        0, kClassName, "TM FFB ZERO \x97 Unofficial Thrustmaster FFB Killswitch",
         style, posX, posY, winW, winH, nullptr, nullptr, hInst, nullptr);
     if (!hwnd) {
         if (gApp.comInitialized) CoUninitialize();

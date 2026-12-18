@@ -6,6 +6,13 @@
 
 ---
 
+
+![TM FFB ZERO main window](assets/screenshot-main.png)
+
+![Hover tooltip explaining the Raw HID kill option](assets/screenshot-tooltip.png)
+
+Hover over any control to see a short explanation of what it does.
+
 **TM FFB ZERO** is a lightweight, zero-dependency native Windows (x64) GUI launcher designed to disable Force Feedback (0%) across all games on **Thrustmaster** steering wheels (`VID 0x044F`), including wheels whose official control panel enforces a minimum FFB floor (such as the T248 / T248X's 20% minimum).
 
 ## Features
@@ -47,7 +54,7 @@ Raw HID (`0x60`) commands are **only** sent to USB PIDs verified against the ope
 
 ## Quick Start (Windows)
 
-1. Download `TM-FFB-Zero-v1.0.1-win64.zip` from the [Releases](../../releases) page and extract `TM-FFB-Zero.exe`.
+1. Download `TM-FFB-Zero-v1.0.2-win64.zip` from the [Releases](../../releases) page and extract `TM-FFB-Zero.exe`.
 2. Connect your Thrustmaster wheel in **PC mode** and let it finish its startup calibration.
 3. Run `TM-FFB-Zero.exe` (no installation required).
    - **Windows SmartScreen note:** Because this is an unsigned open-source community binary, Windows Defender SmartScreen may show a warning on first run. Click **More info → Run anyway** (or build it yourself from source below).
