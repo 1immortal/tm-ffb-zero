@@ -1,4 +1,4 @@
-// TM FFB ZERO \x97 Unofficial Force Feedback Killswitch for Thrustmaster Wheels
+// TM FFB ZERO v2.0.0 \x97 Unofficial Force Feedback Killswitch for Thrustmaster Wheels
 // UNOFFICIAL COMMUNITY TOOL \x97 Not affiliated with, endorsed by, or connected to
 // Thrustmaster (Guillemot Corporation).
 //
@@ -9,16 +9,21 @@
 #define NOMINMAX
 #include <windows.h>
 #include <commctrl.h>
+#include <commdlg.h>
+#include <dbt.h>
 #include <dinput.h>
-#include <setupapi.h>
-#include <shellapi.h>
 #include <hidsdi.h>
 #include <hidpi.h>
+#include <setupapi.h>
+#include <shellapi.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <sstream>
@@ -29,19 +34,54 @@ namespace {
 
 constexpr uint16_t kVidThrustmaster = 0x044F;
 constexpr int kAppIconId = 101;
+constexpr const char* kAppVersion = "v2.0.0";
 
-// Control IDs
+constexpr UINT WM_TRAYICON = WM_APP + 1;
+constexpr UINT kTrayIconId = 1;
+constexpr int kHotkeyToggleId = 1;
+
+constexpr UINT_PTR IDT_GAME_WATCHER = 101;
+constexpr UINT_PTR IDT_DEVICE_DEBOUNCE = 102;
+
+// Control IDs (Main Window)
 enum ControlId : int {
-    IDC_COMBO_DEVICE = 1001,
-    IDC_BTN_RESCAN   = 1002,
-    IDC_BTN_RAWHID   = 1003,
-    IDC_BTN_DI_ONCE  = 1004,
-    IDC_BTN_DI_HOLD  = 1005,
-    IDC_BTN_RESTORE  = 1006,
-    IDC_BTN_DIAG     = 1007,
-    IDC_BTN_CLEAR    = 1008,
-    IDC_EDIT_LOG     = 1009,
-    IDC_BTN_REPORT   = 1010,
+    IDC_COMBO_DEVICE      = 1001,
+    IDC_BTN_RESCAN        = 1002,
+    IDC_BTN_RAWHID        = 1003,
+    IDC_BTN_DI_ONCE       = 1004,
+    IDC_BTN_DI_HOLD       = 1005,
+    IDC_BTN_RESTORE       = 1006,
+    IDC_BTN_DIAG          = 1007,
+    IDC_BTN_CLEAR         = 1008,
+    IDC_EDIT_LOG          = 1009,
+    IDC_BTN_REPORT        = 1010,
+    IDC_SLIDER_GAIN       = 1011,
+    IDC_SLIDER_AUTOCENTER = 1012,
+    IDC_BTN_APPLY_CUSTOM  = 1013,
+    IDC_CHK_TRAY          = 1014,
+    IDC_CHK_HOTKEY        = 1015,
+    IDC_CHK_AUTO_APPLY    = 1016,
+    IDC_BTN_PROFILES      = 1017,
+};
+
+// Tray Menu IDs
+enum TrayMenuId : UINT {
+    IDM_TRAY_SHOW   = 2001,
+    IDM_TRAY_TOGGLE = 2002,
+    IDM_TRAY_EXIT   = 2003,
+};
+
+// Game Profiles Dialog Control IDs
+enum ProfileCtrlId : int {
+    IDC_PROF_ENABLE      = 3001,
+    IDC_PROF_USE_CUSTOM  = 3002,
+    IDC_PROF_AUTORESTORE = 3003,
+    IDC_PROF_LIST        = 3004,
+    IDC_PROF_EDIT        = 3005,
+    IDC_PROF_ADD         = 3006,
+    IDC_PROF_BROWSE      = 3007,
+    IDC_PROF_REMOVE      = 3008,
+    IDC_PROF_SAVE        = 3009,
 };
 
 // Motorsport / Racing Color Palette
@@ -54,10 +94,10 @@ constexpr COLORREF kColRed          = RGB(225, 6, 0);     // #E10600 Racing red
 constexpr COLORREF kColRedHover     = RGB(255, 36, 30);   // #FF241E Racing red hover
 constexpr COLORREF kColRedPress     = RGB(184, 5, 0);     // #B80500 Racing red press
 constexpr COLORREF kColGreen        = RGB(0, 230, 118);   // #00E676 Telemetry green
-constexpr COLORREF kColGreenBg      = RGB(12, 54, 34);    // #0C3622 Active lock fill
-constexpr COLORREF kColGreenBgHover = RGB(18, 72, 46);    // #12482E Active lock hover
+constexpr COLORREF kColGreenBg      = RGB(12, 54, 34);    // #0C3622 Active fill
+constexpr COLORREF kColGreenBgHover = RGB(18, 72, 46);    // #12482E Active hover
 constexpr COLORREF kColAmber        = RGB(255, 179, 0);   // #FFB300 Warning amber
-constexpr COLORREF kColCyan         = RGB(56, 189, 248);  // #38BDF8 Ready indicator
+constexpr COLORREF kColCyan         = RGB(56, 189, 248);  // #38BDF8 Ready / Custom
 constexpr COLORREF kColTextPrimary  = RGB(245, 247, 250); // #F5F7FA Crisp white
 constexpr COLORREF kColTextSilver   = RGB(148, 160, 180); // #94A0B4 Silver
 constexpr COLORREF kColTextMuted    = RGB(108, 119, 138); // #6C778A Muted
@@ -69,17 +109,15 @@ constexpr COLORREF kColLogBg        = RGB(11, 13, 17);    // #0B0D11 Telemetry l
 constexpr COLORREF kColLogText      = RGB(214, 222, 235); // #D6DEEB Telemetry log fg
 constexpr COLORREF kColFooterBg     = RGB(13, 15, 20);    // #0D0F14 Footer strip
 
-// Verified Thrustmaster PIDs from Kimplul/hid-tmff2 (using 0x60 output report
-// with t300rs_set_gain & t300rs_set_autocenter)
+// Verified Thrustmaster PIDs from Kimplul/hid-tmff2 (0x60 output report)
 struct KnownWheelSpec {
     uint16_t pid;
     const char* modelName;
     bool rawHid0x60Supported;
-    uint16_t rawHidReportBytes; // Total report length including Report ID byte (0x60)
+    uint16_t rawHidReportBytes;
 };
 
 constexpr std::array<KnownWheelSpec, 14> kKnownThrustmasterPids = {{
-    // Verified in Kimplul/hid-tmff2 (src/hid-tmff2.h + src/tm*/hid-tm*.c)
     { 0xB696, "T248 / T248X (PC Mode)",       true,  64 },
     { 0xB66E, "T300RS (PS3 Normal / PC)",     true,  64 },
     { 0xB66F, "T300RS (PS3 Advanced Mode)",   true,  64 },
@@ -87,7 +125,6 @@ constexpr std::array<KnownWheelSpec, 14> kKnownThrustmasterPids = {{
     { 0xB669, "TX Racing Wheel (PC Mode)",    true,  64 },
     { 0xB689, "TS-PC Racer",                  true,  64 },
     { 0xB692, "TS-XW Racer (PC Mode)",        true,  64 },
-    // Other known Thrustmaster wheels (DirectInput FFB Off only \x97 different/unverified HID)
     { 0xB677, "T150 (PC Mode)",               false,  0 },
     { 0xB67F, "TMX (PC Mode)",                false,  0 },
     { 0xB65E, "T500RS",                       false,  0 },
@@ -133,7 +170,21 @@ enum class StatusState {
     NoWheel,
     Ready,
     FfbOff,
+    CustomFfb,
     LockActive,
+    GameWatchActive,
+};
+
+struct AppConfig {
+    int customGain = 0;
+    int customAutocenter = 0;
+    bool minimizeToTray = true;
+    bool hotkeyEnabled = false;
+    bool autoApplyOnConnect = false;
+    bool watcherEnabled = false;
+    bool watcherUseCustom = false;
+    bool watcherAutoRestore = true;
+    std::vector<std::string> watchedGames;
 };
 
 struct AppState {
@@ -145,13 +196,27 @@ struct AppState {
     HWND btnDiHold = nullptr;
     HWND btnRestore = nullptr;
     HWND btnDiag = nullptr;
-    HWND btnClear = nullptr;
     HWND btnReport = nullptr;
+    HWND sliderGain = nullptr;
+    HWND sliderAutocenter = nullptr;
+    HWND btnApplyCustom = nullptr;
+    HWND chkTray = nullptr;
+    HWND chkHotkey = nullptr;
+    HWND chkAutoApply = nullptr;
+    HWND btnProfiles = nullptr;
+    HWND btnClear = nullptr;
     HWND editLog = nullptr;
     HWND tooltip = nullptr;
 
     int dpi = 96;
     bool comInitialized = false;
+    bool trayAdded = false;
+    bool hotkeyRegistered = false;
+    bool ffbCurrentlyKilled = false;
+    bool watchedGameRunning = false;
+    std::string activeGameName;
+    HDEVNOTIFY hDevNotify = nullptr;
+
     IDirectInput8A* di = nullptr;
     IDirectInputDevice8A* heldDev = nullptr;
     std::string heldDevName;
@@ -160,6 +225,9 @@ struct AppState {
     int selectedIdx = -1;
     StatusState status = StatusState::NoWheel;
     int hoveredBtnId = 0;
+
+    AppConfig cfg;
+    std::string configPath;
 
     // GDI resources
     HFONT fontTitle = nullptr;
@@ -188,6 +256,19 @@ std::string Hex16(uint16_t v) {
     char buf[8];
     std::snprintf(buf, sizeof(buf), "%04X", static_cast<unsigned>(v));
     return buf;
+}
+
+std::string ToLowerAscii(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string TrimAscii(const std::string& s) {
+    size_t a = 0;
+    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    size_t b = s.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
 }
 
 std::string FormatHr(HRESULT hr) {
@@ -266,9 +347,7 @@ void AppendLog(const std::string& text) {
             stamped += "           " + line + "\r\n";
         }
     }
-    if (first) {
-        stamped = ts + "\r\n";
-    }
+    if (first) stamped = ts + "\r\n";
     int len = GetWindowTextLengthA(gApp.editLog);
     SendMessageA(gApp.editLog, EM_SETSEL, static_cast<WPARAM>(len), static_cast<LPARAM>(len));
     SendMessageA(gApp.editLog, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(stamped.c_str()));
@@ -295,11 +374,21 @@ bool CopyTextToClipboard(HWND owner, const std::string& text) {
     return true;
 }
 
+void UpdateProfilesButtonLabel() {
+    if (!gApp.btnProfiles) return;
+    std::ostringstream oss;
+    if (gApp.cfg.watcherEnabled) {
+        oss << "GAME PROFILES (" << gApp.cfg.watchedGames.size() << " ON)";
+    } else {
+        oss << "GAME PROFILES...";
+    }
+    SetWindowTextA(gApp.btnProfiles, oss.str().c_str());
+    InvalidateRect(gApp.btnProfiles, nullptr, FALSE);
+}
+
 void SetStatus(StatusState st) {
     gApp.status = st;
-    if (gApp.hwnd) {
-        InvalidateRect(gApp.hwnd, nullptr, FALSE);
-    }
+    if (gApp.hwnd) InvalidateRect(gApp.hwnd, nullptr, FALSE);
     if (gApp.btnDiHold) {
         SetWindowTextA(gApp.btnDiHold,
                        gApp.heldDev ? "RELEASE FFB LOCK (ACTIVE)" : "HOLD FFB OFF (BACKGROUND)");
@@ -315,7 +404,6 @@ void TryEnableDarkTitleBar(HWND hwnd) {
         reinterpret_cast<void*>(GetProcAddress(dwm, "DwmSetWindowAttribute")));
     if (fn) {
         BOOL dark = TRUE;
-        // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win11 / Win10 2004+), 19 = older Win10
         if (FAILED(fn(hwnd, 20, &dark, sizeof(dark)))) {
             fn(hwnd, 19, &dark, sizeof(dark));
         }
@@ -341,6 +429,86 @@ int QueryWindowDpi(HWND hwnd) {
 }
 
 // -----------------------------------------------------------------------------
+// Config Persistence (tm-ffb-zero.ini next to exe, fallback %APPDATA%)
+// -----------------------------------------------------------------------------
+
+std::string ResolveConfigPath() {
+    char exePath[MAX_PATH]{};
+    DWORD n = GetModuleFileNameA(nullptr, exePath, MAX_PATH);
+    std::string localIni;
+    if (n > 0 && n < MAX_PATH) {
+        std::string p(exePath, n);
+        size_t slash = p.find_last_of("\\/");
+        if (slash != std::string::npos) {
+            localIni = p.substr(0, slash + 1) + "tm-ffb-zero.ini";
+            HANDLE h = CreateFileA(localIni.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                CloseHandle(h);
+                return localIni;
+            }
+        }
+    }
+    char appData[MAX_PATH]{};
+    if (GetEnvironmentVariableA("APPDATA", appData, MAX_PATH) > 0) {
+        std::string dir = std::string(appData) + "\\TM-FFB-Zero";
+        CreateDirectoryA(dir.c_str(), nullptr);
+        return dir + "\\config.ini";
+    }
+    return localIni.empty() ? "tm-ffb-zero.ini" : localIni;
+}
+
+void LoadConfig() {
+    gApp.configPath = ResolveConfigPath();
+    const char* f = gApp.configPath.c_str();
+    gApp.cfg.customGain = std::clamp(static_cast<int>(GetPrivateProfileIntA("Settings", "CustomGain", 0, f)), 0, 100);
+    gApp.cfg.customAutocenter = std::clamp(static_cast<int>(GetPrivateProfileIntA("Settings", "CustomAutocenter", 0, f)), 0, 100);
+    gApp.cfg.minimizeToTray = GetPrivateProfileIntA("Settings", "MinimizeToTray", 1, f) != 0;
+    gApp.cfg.hotkeyEnabled = GetPrivateProfileIntA("Settings", "HotkeyEnabled", 0, f) != 0;
+    gApp.cfg.autoApplyOnConnect = GetPrivateProfileIntA("Settings", "AutoApplyOnConnect", 0, f) != 0;
+    gApp.cfg.watcherEnabled = GetPrivateProfileIntA("Watcher", "Enabled", 0, f) != 0;
+    gApp.cfg.watcherUseCustom = GetPrivateProfileIntA("Watcher", "UseCustom", 0, f) != 0;
+    gApp.cfg.watcherAutoRestore = GetPrivateProfileIntA("Watcher", "AutoRestore", 1, f) != 0;
+
+    gApp.cfg.watchedGames.clear();
+    char buf[4096]{};
+    DWORD got = GetPrivateProfileStringA("Watcher", "Games", "", buf, sizeof(buf), f);
+    if (got > 0) {
+        std::istringstream iss(buf);
+        std::string item;
+        while (std::getline(iss, item, ';')) {
+            item = TrimAscii(item);
+            if (!item.empty()) gApp.cfg.watchedGames.push_back(item);
+        }
+    }
+}
+
+void SaveConfig() {
+    if (gApp.configPath.empty()) gApp.configPath = ResolveConfigPath();
+    const char* f = gApp.configPath.c_str();
+    auto writeInt = [&](const char* sec, const char* key, int val) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%d", val);
+        WritePrivateProfileStringA(sec, key, buf, f);
+    };
+    writeInt("Settings", "CustomGain", gApp.cfg.customGain);
+    writeInt("Settings", "CustomAutocenter", gApp.cfg.customAutocenter);
+    writeInt("Settings", "MinimizeToTray", gApp.cfg.minimizeToTray ? 1 : 0);
+    writeInt("Settings", "HotkeyEnabled", gApp.cfg.hotkeyEnabled ? 1 : 0);
+    writeInt("Settings", "AutoApplyOnConnect", gApp.cfg.autoApplyOnConnect ? 1 : 0);
+    writeInt("Watcher", "Enabled", gApp.cfg.watcherEnabled ? 1 : 0);
+    writeInt("Watcher", "UseCustom", gApp.cfg.watcherUseCustom ? 1 : 0);
+    writeInt("Watcher", "AutoRestore", gApp.cfg.watcherAutoRestore ? 1 : 0);
+
+    std::string joined;
+    for (size_t i = 0; i < gApp.cfg.watchedGames.size(); ++i) {
+        if (i > 0) joined.push_back(';');
+        joined += gApp.cfg.watchedGames[i];
+    }
+    WritePrivateProfileStringA("Watcher", "Games", joined.c_str(), f);
+}
+
+// -----------------------------------------------------------------------------
 // DirectInput & HID Logic (Strictly Thrustmaster VID 0x044F)
 // -----------------------------------------------------------------------------
 
@@ -353,11 +521,7 @@ BOOL CALLBACK EnumThrustmasterCallback(const DIDEVICEINSTANCEA* pdidInstance, VO
     auto* ctx = static_cast<EnumCtx*>(pContext);
     uint16_t vid = static_cast<uint16_t>(pdidInstance->guidProduct.Data1 & 0xFFFFu);
     uint16_t pid = static_cast<uint16_t>((pdidInstance->guidProduct.Data1 >> 16) & 0xFFFFu);
-
-    // Strictly Thrustmaster (VID 0x044F) only \x97 ignore all other manufacturers.
-    if (vid != kVidThrustmaster) {
-        return DIENUM_CONTINUE;
-    }
+    if (vid != kVidThrustmaster) return DIENUM_CONTINUE;
 
     DeviceInfo info{};
     info.inst = *pdidInstance;
@@ -406,9 +570,7 @@ HRESULT GetDwordProp(IDirectInputDevice8A* dev, REFGUID prop, DWORD& outVal) {
     dip.diph.dwObj = 0;
     dip.diph.dwHow = DIPH_DEVICE;
     HRESULT hr = dev->GetProperty(prop, &dip.diph);
-    if (SUCCEEDED(hr)) {
-        outVal = dip.dwData;
-    }
+    if (SUCCEEDED(hr)) outVal = dip.dwData;
     return hr;
 }
 
@@ -432,9 +594,7 @@ std::vector<HidEntry> EnumerateThrustmasterHid() {
         std::vector<uint8_t> buf(reqSize, 0);
         auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_A*>(buf.data());
         detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_A);
-        if (!SetupDiGetDeviceInterfaceDetailA(infoSet, &ifaceData, detail, reqSize, nullptr, nullptr)) {
-            continue;
-        }
+        if (!SetupDiGetDeviceInterfaceDetailA(infoSet, &ifaceData, detail, reqSize, nullptr, nullptr)) continue;
 
         HANDLE h = CreateFileA(
             detail->DevicePath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -496,6 +656,156 @@ bool SendHidOutputReport(HANDLE h, const std::vector<uint8_t>& report, const cha
     return false;
 }
 
+bool SendRawHidLevels(uint16_t filterPid, int gainPct, int autocenterPct,
+                      bool enableAutocenterOverride, std::ostringstream& log) {
+    gainPct = std::clamp(gainPct, 0, 100);
+    autocenterPct = std::clamp(autocenterPct, 0, 100);
+
+    uint8_t gainByte = static_cast<uint8_t>((gainPct * 255 + 50) / 100);
+    uint16_t acVal = static_cast<uint16_t>((static_cast<uint32_t>(autocenterPct) * 65535u + 50u) / 100u);
+
+    auto hids = EnumerateThrustmasterHid();
+    if (hids.empty()) {
+        log << "No Thrustmaster HID interfaces (VID 0x044F) found.";
+        return false;
+    }
+
+    int attempted = 0;
+    int succeeded = 0;
+    for (const auto& e : hids) {
+        if (filterPid != 0 && e.pid != filterPid) continue;
+        const auto* spec = LookupKnownPid(e.pid);
+        if (!spec || !spec->rawHid0x60Supported) continue;
+        if (!e.hasCaps || e.outputLen != spec->rawHidReportBytes) {
+            log << "Skipping HID [044F:" << Hex16(e.pid) << "] OutLen=" << e.outputLen
+                << " (expected " << spec->rawHidReportBytes << ")\n";
+            continue;
+        }
+
+        ++attempted;
+        log << "Opening HID [044F:" << Hex16(e.pid) << "] (" << spec->modelName
+            << ") OutLen=" << e.outputLen << "...\n";
+
+        HANDLE h = CreateFileA(
+            e.path.c_str(), GENERIC_WRITE | GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            h = CreateFileA(
+                e.path.c_str(), GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        }
+        if (h == INVALID_HANDLE_VALUE) {
+            log << "  [FAIL] CreateFile: " << FormatWinErr(GetLastError())
+                << " (try running as Administrator, or use DirectInput mode)\n";
+            continue;
+        }
+
+        std::vector<uint8_t> rptGain(spec->rawHidReportBytes, 0);
+        rptGain[0] = 0x60;
+        rptGain[1] = 0x02;
+        rptGain[2] = gainByte;
+
+        char gainLbl[48];
+        std::snprintf(gainLbl, sizeof(gainLbl), "Gain=%d%% (60 02 %02X)", gainPct, gainByte);
+        bool ok1 = SendHidOutputReport(h, rptGain, gainLbl, log);
+
+        bool ok2 = true;
+        bool ok3 = true;
+        if (enableAutocenterOverride) {
+            std::vector<uint8_t> rptAcEn(spec->rawHidReportBytes, 0);
+            rptAcEn[0] = 0x60;
+            rptAcEn[1] = 0x08;
+            rptAcEn[2] = 0x04;
+            rptAcEn[3] = 0x01;
+            rptAcEn[4] = 0x00;
+            ok2 = SendHidOutputReport(h, rptAcEn, "AC-Override=ON (60 08 04 01 00)", log);
+
+            std::vector<uint8_t> rptAcVal(spec->rawHidReportBytes, 0);
+            rptAcVal[0] = 0x60;
+            rptAcVal[1] = 0x08;
+            rptAcVal[2] = 0x03;
+            rptAcVal[3] = static_cast<uint8_t>(acVal & 0xFFu);
+            rptAcVal[4] = static_cast<uint8_t>((acVal >> 8) & 0xFFu);
+            char acLbl[64];
+            std::snprintf(acLbl, sizeof(acLbl), "AC=%d%% (60 08 03 %02X %02X)",
+                          autocenterPct, rptAcVal[3], rptAcVal[4]);
+            ok3 = SendHidOutputReport(h, rptAcVal, acLbl, log);
+        } else {
+            std::vector<uint8_t> rptAcDis(spec->rawHidReportBytes, 0);
+            rptAcDis[0] = 0x60;
+            rptAcDis[1] = 0x08;
+            rptAcDis[2] = 0x04;
+            rptAcDis[3] = 0x00;
+            rptAcDis[4] = 0x00;
+            ok2 = SendHidOutputReport(h, rptAcDis, "AC-Override=OFF (60 08 04 00 00)", log);
+        }
+
+        CloseHandle(h);
+        if (ok1 && ok2 && ok3) ++succeeded;
+    }
+
+    if (attempted == 0) {
+        log << "No matching verified Thrustmaster HID interface with the expected output report length was exposed.";
+        return false;
+    }
+    return succeeded > 0;
+}
+
+bool DirectInputOneShot(IDirectInput8A* di, HWND hwnd, const DeviceInfo& target,
+                        bool restore, std::ostringstream& log) {
+    IDirectInputDevice8A* dev = nullptr;
+    HRESULT hr = di->CreateDevice(target.inst.guidInstance, &dev, nullptr);
+    log << "  CreateDevice:                         " << FormatHr(hr) << "\n";
+    if (FAILED(hr) || !dev) return false;
+
+    hr = dev->SetDataFormat(&c_dfDIJoystick2);
+    log << "  SetDataFormat(c_dfDIJoystick2):       " << FormatHr(hr) << "\n";
+
+    hr = dev->SetCooperativeLevel(hwnd, DISCL_EXCLUSIVE | DISCL_BACKGROUND);
+    log << "  SetCooperativeLevel(EXCLUSIVE|BG):    " << FormatHr(hr) << "\n";
+    if (FAILED(hr)) {
+        dev->Release();
+        return false;
+    }
+
+    if (restore) {
+        log << "  SetProperty(AUTOCENTER = ON):         "
+            << FormatHr(SetDwordProp(dev, DIPROP_AUTOCENTER, DIPROPAUTOCENTER_ON)) << "\n";
+        log << "  SetProperty(FFGAIN = 10000):          "
+            << FormatHr(SetDwordProp(dev, DIPROP_FFGAIN, 10000)) << "\n";
+    } else {
+        log << "  SetProperty(AUTOCENTER = OFF):        "
+            << FormatHr(SetDwordProp(dev, DIPROP_AUTOCENTER, DIPROPAUTOCENTER_OFF)) << "\n";
+        log << "  SetProperty(FFGAIN = 0):              "
+            << FormatHr(SetDwordProp(dev, DIPROP_FFGAIN, 0)) << "\n";
+    }
+
+    hr = dev->Acquire();
+    log << "  Acquire():                            " << FormatHr(hr) << "\n";
+    bool ok = false;
+    if (SUCCEEDED(hr)) {
+        if (restore) {
+            HRESULT hrR = dev->SendForceFeedbackCommand(DISFFC_RESET);
+            log << "  SendForceFeedbackCommand(RESET):      " << FormatHr(hrR) << "\n";
+            HRESULT hrOn = dev->SendForceFeedbackCommand(DISFFC_SETACTUATORSON);
+            log << "  SendForceFeedbackCommand(ACTUATORSON):" << FormatHr(hrOn) << "\n";
+            ok = SUCCEEDED(hrR) || SUCCEEDED(hrOn);
+        } else {
+            HRESULT hrS = dev->SendForceFeedbackCommand(DISFFC_STOPALL);
+            log << "  SendForceFeedbackCommand(STOPALL):    " << FormatHr(hrS) << "\n";
+            HRESULT hrA = dev->SendForceFeedbackCommand(DISFFC_SETACTUATORSOFF);
+            log << "  SendForceFeedbackCommand(ACTUATORSOFF):" << FormatHr(hrA) << "\n";
+            HRESULT hrG2 = SetDwordProp(dev, DIPROP_FFGAIN, 0);
+            log << "  SetProperty(FFGAIN = 0, acquired):    " << FormatHr(hrG2) << "\n";
+            ok = SUCCEEDED(hrA) || SUCCEEDED(hrG2);
+        }
+        log << "  Unacquire():                          " << FormatHr(dev->Unacquire()) << "\n";
+    }
+
+    dev->Release();
+    return ok;
+}
+
 void ReleaseHeldLock(bool quiet = false) {
     if (!gApp.heldDev) return;
     HRESULT hrU = gApp.heldDev->Unacquire();
@@ -508,6 +818,7 @@ void ReleaseHeldLock(bool quiet = false) {
         AppendLog(oss.str());
     }
     gApp.heldDevName.clear();
+    gApp.ffbCurrentlyKilled = false;
     SetStatus(gApp.devices.empty() ? StatusState::NoWheel : StatusState::Ready);
 }
 
@@ -538,11 +849,7 @@ void RefreshDeviceList(bool logResult) {
             const auto* spec = LookupKnownPid(d.pid);
             std::ostringstream label;
             label << d.inst.tszProductName << "  [044F:" << Hex16(d.pid) << "]";
-            if (spec && spec->rawHid0x60Supported) {
-                label << "  \x95  Raw HID + DI";
-            } else {
-                label << "  \x95  DirectInput";
-            }
+            label << ((spec && spec->rawHid0x60Supported) ? "  \x95  Raw HID + DI" : "  \x95  DirectInput");
             SendMessageA(gApp.comboDevice, CB_ADDSTRING, 0,
                          reinterpret_cast<LPARAM>(label.str().c_str()));
             if (d.pid == 0xB696) bestIdx = static_cast<int>(i);
@@ -550,7 +857,7 @@ void RefreshDeviceList(bool logResult) {
         }
         gApp.selectedIdx = bestIdx;
         SendMessageA(gApp.comboDevice, CB_SETCURSEL, static_cast<WPARAM>(bestIdx), 0);
-        if (!gApp.heldDev) SetStatus(StatusState::Ready);
+        if (!gApp.heldDev && gApp.status == StatusState::NoWheel) SetStatus(StatusState::Ready);
 
         if (logResult) {
             std::ostringstream oss;
@@ -564,9 +871,9 @@ void RefreshDeviceList(bool logResult) {
     InvalidateRect(gApp.hwnd, nullptr, FALSE);
 }
 
-void ActionRawHidKill() {
+bool ActionRawHidApply(int gainPct, int autocenterPct, const char* headerTitle, bool fromWatcher = false) {
     std::ostringstream log;
-    log << "--- KILL FFB: RAW HID (0x60 Gain=0 + Autocenter=0) ---\n";
+    log << "--- " << headerTitle << " (Gain=" << gainPct << "%, Auto-Center=" << autocenterPct << "%) ---\n";
 
     const DeviceInfo* sel = CurrentDevice();
     uint16_t filterPid = 0;
@@ -578,156 +885,48 @@ void ActionRawHidKill() {
                 << ") is NOT in the verified Kimplul/hid-tmff2 0x60 raw HID table.\n"
                 << "Skipping raw HID send for safety. Use DirectInput One-Shot or Hold FFB Off instead.";
             AppendLog(log.str());
-            return;
+            return false;
         }
         filterPid = sel->pid;
         log << "Target: " << spec->modelName << " [044F:" << Hex16(sel->pid)
             << "], Report 0x60 (" << spec->rawHidReportBytes << " bytes)\n";
     } else {
-        log << "No DirectInput wheel selected \x97 scanning all VID 0x044F HID interfaces for verified hid-tmff2 PIDs...\n";
+        log << "No DirectInput wheel selected \x97 scanning VID 0x044F HID interfaces for verified hid-tmff2 PIDs...\n";
     }
 
-    auto hids = EnumerateThrustmasterHid();
-    if (hids.empty()) {
-        log << "No Thrustmaster HID interfaces (VID 0x044F) found.";
-        AppendLog(log.str());
-        return;
-    }
-
-    int attempted = 0;
-    int succeeded = 0;
-    for (const auto& e : hids) {
-        if (filterPid != 0 && e.pid != filterPid) continue;
-        const auto* spec = LookupKnownPid(e.pid);
-        if (!spec || !spec->rawHid0x60Supported) continue;
-
-        if (!e.hasCaps || e.outputLen != spec->rawHidReportBytes) {
-            log << "Skipping HID [044F:" << Hex16(e.pid) << "] OutLen=" << e.outputLen
-                << " (expected " << spec->rawHidReportBytes << ")\n";
-            continue;
-        }
-
-        ++attempted;
-        log << "Opening HID [044F:" << Hex16(e.pid) << "] (" << spec->modelName
-            << ") OutLen=" << e.outputLen << "...\n";
-
-        HANDLE h = CreateFileA(
-            e.path.c_str(), GENERIC_WRITE | GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (h == INVALID_HANDLE_VALUE) {
-            h = CreateFileA(
-                e.path.c_str(), GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-        }
-        if (h == INVALID_HANDLE_VALUE) {
-            log << "  [FAIL] CreateFile: " << FormatWinErr(GetLastError())
-                << " (try running as Administrator, or use DirectInput mode)\n";
-            continue;
-        }
-
-        std::vector<uint8_t> rptGain0(spec->rawHidReportBytes, 0);
-        rptGain0[0] = 0x60;
-        rptGain0[1] = 0x02; // cmd: set gain
-        rptGain0[2] = 0x00; // gain = 0%
-
-        std::vector<uint8_t> rptAcEnable(spec->rawHidReportBytes, 0);
-        rptAcEnable[0] = 0x60;
-        rptAcEnable[1] = 0x08; // cmd: autocenter
-        rptAcEnable[2] = 0x04; // code: enable custom autocenter override
-        rptAcEnable[3] = 0x01; // LE u16 = 0x0001
-        rptAcEnable[4] = 0x00;
-
-        std::vector<uint8_t> rptAcZero(spec->rawHidReportBytes, 0);
-        rptAcZero[0] = 0x60;
-        rptAcZero[1] = 0x08; // cmd: autocenter
-        rptAcZero[2] = 0x03; // code: autocenter strength
-        rptAcZero[3] = 0x00; // LE u16 = 0x0000
-        rptAcZero[4] = 0x00;
-
-        bool ok1 = SendHidOutputReport(h, rptGain0, "Gain=0% (60 02 00)", log);
-        bool ok2 = SendHidOutputReport(h, rptAcEnable, "AC-Override (60 08 04 01 00)", log);
-        bool ok3 = SendHidOutputReport(h, rptAcZero, "AC=0 (60 08 03 00 00)", log);
-        CloseHandle(h);
-
-        if (ok1 && ok2 && ok3) {
-            ++succeeded;
-            log << "  ==> SUCCESS: All 3 raw HID commands accepted! Test turning the wheel.";
+    bool ok = SendRawHidLevels(filterPid, gainPct, autocenterPct, true, log);
+    if (ok) {
+        log << "  ==> SUCCESS: Raw HID commands accepted!";
+        gApp.ffbCurrentlyKilled = (gainPct == 0 && autocenterPct == 0);
+        if (!gApp.heldDev) {
+            if (fromWatcher) SetStatus(StatusState::GameWatchActive);
+            else SetStatus((gainPct == 0 && autocenterPct == 0) ? StatusState::FfbOff : StatusState::CustomFfb);
         }
     }
-
-    if (attempted == 0) {
-        log << "No matching verified Thrustmaster HID interface with the expected output report length was exposed.\n"
-            << "Thrustmaster's Windows driver may filter vendor HID \x97 click COPY DIAGNOSTICS to inspect, or use DirectInput mode.";
-    } else if (succeeded > 0 && !gApp.heldDev) {
-        SetStatus(StatusState::FfbOff);
-    }
-
     AppendLog(log.str());
+    return ok;
 }
 
-void ActionDirectInputOneShot() {
+bool ActionDirectInputOneShot(bool fromWatcher = false) {
     const DeviceInfo* sel = CurrentDevice();
     if (!sel) {
         AppendLog("No Thrustmaster wheel selected. Connect your wheel and click Rescan.");
-        return;
+        return false;
     }
-    if (gApp.heldDev) {
-        ReleaseHeldLock();
-    }
+    if (gApp.heldDev) ReleaseHeldLock();
 
     std::ostringstream log;
     log << "--- KILL FFB: DIRECTINPUT ONE-SHOT (" << sel->inst.tszProductName << ") ---\n";
-
-    IDirectInputDevice8A* dev = nullptr;
-    HRESULT hr = gApp.di->CreateDevice(sel->inst.guidInstance, &dev, nullptr);
-    log << "  CreateDevice:                         " << FormatHr(hr) << "\n";
-    if (FAILED(hr) || !dev) {
-        AppendLog(log.str());
-        return;
-    }
-
-    hr = dev->SetDataFormat(&c_dfDIJoystick2);
-    log << "  SetDataFormat(c_dfDIJoystick2):       " << FormatHr(hr) << "\n";
-
-    hr = dev->SetCooperativeLevel(gApp.hwnd, DISCL_EXCLUSIVE | DISCL_BACKGROUND);
-    log << "  SetCooperativeLevel(EXCLUSIVE|BG):    " << FormatHr(hr) << "\n";
-    if (FAILED(hr)) {
-        log << "  [!] Close any game or Thrustmaster Control Panel holding exclusive access and retry.";
-        dev->Release();
-        AppendLog(log.str());
-        return;
-    }
-
-    hr = SetDwordProp(dev, DIPROP_AUTOCENTER, DIPROPAUTOCENTER_OFF);
-    log << "  SetProperty(AUTOCENTER = OFF):        " << FormatHr(hr) << "\n";
-
-    hr = SetDwordProp(dev, DIPROP_FFGAIN, 0);
-    log << "  SetProperty(FFGAIN = 0):              " << FormatHr(hr) << "\n";
-
-    hr = dev->Acquire();
-    log << "  Acquire():                            " << FormatHr(hr) << "\n";
-    bool ok = false;
-    if (SUCCEEDED(hr)) {
-        HRESULT hrS = dev->SendForceFeedbackCommand(DISFFC_STOPALL);
-        log << "  SendForceFeedbackCommand(STOPALL):    " << FormatHr(hrS) << "\n";
-
-        HRESULT hrA = dev->SendForceFeedbackCommand(DISFFC_SETACTUATORSOFF);
-        log << "  SendForceFeedbackCommand(ACTUATORSOFF):" << FormatHr(hrA) << "\n";
-
-        HRESULT hrG2 = SetDwordProp(dev, DIPROP_FFGAIN, 0);
-        log << "  SetProperty(FFGAIN = 0, acquired):    " << FormatHr(hrG2) << "\n";
-
-        HRESULT hrU = dev->Unacquire();
-        log << "  Unacquire():                          " << FormatHr(hrU) << "\n";
-        ok = SUCCEEDED(hrA) || SUCCEEDED(hrG2);
-    }
-
-    dev->Release();
+    bool ok = DirectInputOneShot(gApp.di, gApp.hwnd, *sel, false, log);
     if (ok) {
         log << "  ==> One-shot DirectInput FFB Off complete (wheel released for games).";
-        SetStatus(StatusState::FfbOff);
+        gApp.ffbCurrentlyKilled = true;
+        SetStatus(fromWatcher ? StatusState::GameWatchActive : StatusState::FfbOff);
+    } else {
+        log << "  [!] Close any game or Thrustmaster Control Panel holding exclusive access and retry.";
     }
     AppendLog(log.str());
+    return ok;
 }
 
 void ActionToggleHoldLock() {
@@ -735,7 +934,6 @@ void ActionToggleHoldLock() {
         ReleaseHeldLock();
         return;
     }
-
     const DeviceInfo* sel = CurrentDevice();
     if (!sel) {
         AppendLog("No Thrustmaster wheel selected. Connect your wheel and click Rescan.");
@@ -748,10 +946,7 @@ void ActionToggleHoldLock() {
     IDirectInputDevice8A* dev = nullptr;
     HRESULT hr = gApp.di->CreateDevice(sel->inst.guidInstance, &dev, nullptr);
     log << "  CreateDevice:                         " << FormatHr(hr) << "\n";
-    if (FAILED(hr) || !dev) {
-        AppendLog(log.str());
-        return;
-    }
+    if (FAILED(hr) || !dev) { AppendLog(log.str()); return; }
 
     dev->SetDataFormat(&c_dfDIJoystick2);
     hr = dev->SetCooperativeLevel(gApp.hwnd, DISCL_EXCLUSIVE | DISCL_BACKGROUND);
@@ -770,11 +965,7 @@ void ActionToggleHoldLock() {
 
     hr = dev->Acquire();
     log << "  Acquire():                            " << FormatHr(hr) << "\n";
-    if (FAILED(hr)) {
-        dev->Release();
-        AppendLog(log.str());
-        return;
-    }
+    if (FAILED(hr)) { dev->Release(); AppendLog(log.str()); return; }
 
     log << "  SendForceFeedbackCommand(STOPALL):    "
         << FormatHr(dev->SendForceFeedbackCommand(DISFFC_STOPALL)) << "\n";
@@ -785,67 +976,65 @@ void ActionToggleHoldLock() {
 
     gApp.heldDev = dev;
     gApp.heldDevName = sel->inst.tszProductName;
+    gApp.ffbCurrentlyKilled = true;
     log << "  ==> LOCK ACTIVE: Holding wheel in background with actuators OFF. Click again to release.";
     SetStatus(StatusState::LockActive);
     AppendLog(log.str());
 }
 
-void ActionRestoreNormalFfb() {
-    if (gApp.heldDev) {
-        ReleaseHeldLock();
-    }
-
-    const DeviceInfo* sel = CurrentDevice();
-    if (!sel) {
-        AppendLog("No Thrustmaster wheel selected. Connect your wheel and click Rescan.");
-        return;
-    }
+void ActionRestoreNormalFfb(const char* reason = nullptr) {
+    if (gApp.heldDev) ReleaseHeldLock();
 
     std::ostringstream log;
-    log << "--- RESTORE NORMAL FFB (" << sel->inst.tszProductName << ") ---\n";
+    log << "--- RESTORE NORMAL FFB" << (reason ? std::string(" (") + reason + ")" : "") << " ---\n";
 
-    IDirectInputDevice8A* dev = nullptr;
-    HRESULT hr = gApp.di->CreateDevice(sel->inst.guidInstance, &dev, nullptr);
-    log << "  CreateDevice:                         " << FormatHr(hr) << "\n";
-    if (FAILED(hr) || !dev) {
-        AppendLog(log.str());
-        return;
+    const DeviceInfo* sel = CurrentDevice();
+    uint16_t filterPid = sel ? sel->pid : 0;
+    const auto* spec = sel ? LookupKnownPid(sel->pid) : nullptr;
+    if (!sel || (spec && spec->rawHid0x60Supported)) {
+        log << "[Raw HID 0x60] Restoring Gain=100% and disabling custom autocenter override...\n";
+        SendRawHidLevels(filterPid, 100, 0, false, log);
     }
 
-    dev->SetDataFormat(&c_dfDIJoystick2);
-    hr = dev->SetCooperativeLevel(gApp.hwnd, DISCL_EXCLUSIVE | DISCL_BACKGROUND);
-    log << "  SetCooperativeLevel(EXCLUSIVE|BG):    " << FormatHr(hr) << "\n";
-    if (FAILED(hr)) {
-        dev->Release();
-        AppendLog(log.str());
-        return;
+    if (sel && gApp.di) {
+        log << "[DirectInput] Resetting " << sel->inst.tszProductName << "...\n";
+        DirectInputOneShot(gApp.di, gApp.hwnd, *sel, true, log);
+    } else if (!sel) {
+        log << "No DirectInput Thrustmaster wheel selected for DirectInput reset.\n";
     }
 
-    log << "  SetProperty(AUTOCENTER = ON):         "
-        << FormatHr(SetDwordProp(dev, DIPROP_AUTOCENTER, DIPROPAUTOCENTER_ON)) << "\n";
-    log << "  SetProperty(FFGAIN = 10000):          "
-        << FormatHr(SetDwordProp(dev, DIPROP_FFGAIN, 10000)) << "\n";
-
-    hr = dev->Acquire();
-    log << "  Acquire():                            " << FormatHr(hr) << "\n";
-    if (SUCCEEDED(hr)) {
-        log << "  SendForceFeedbackCommand(RESET):      "
-            << FormatHr(dev->SendForceFeedbackCommand(DISFFC_RESET)) << "\n";
-        log << "  SendForceFeedbackCommand(ACTUATORSON):"
-            << FormatHr(dev->SendForceFeedbackCommand(DISFFC_SETACTUATORSON)) << "\n";
-        log << "  Unacquire():                          "
-            << FormatHr(dev->Unacquire()) << "\n";
-    }
-
-    dev->Release();
-    log << "  ==> Normal FFB restored. (If you used Raw HID, you can also re-apply strength in Thrustmaster Control Panel or replug USB.)";
-    SetStatus(StatusState::Ready);
+    gApp.ffbCurrentlyKilled = false;
+    SetStatus(gApp.devices.empty() ? StatusState::NoWheel : StatusState::Ready);
+    log << "  ==> Normal FFB restored.";
     AppendLog(log.str());
+}
+
+void ActionSmartKillOrCustom(bool useCustom, const char* triggerLabel, bool fromWatcher = false) {
+    int gain = useCustom ? gApp.cfg.customGain : 0;
+    int ac = useCustom ? gApp.cfg.customAutocenter : 0;
+    const DeviceInfo* sel = CurrentDevice();
+    const auto* spec = sel ? LookupKnownPid(sel->pid) : nullptr;
+    if (!sel || (spec && spec->rawHid0x60Supported)) {
+        if (ActionRawHidApply(gain, ac, triggerLabel, fromWatcher)) return;
+    }
+    if (sel) {
+        ActionDirectInputOneShot(fromWatcher);
+    }
+}
+
+void ActionToggleFfbShortcut(const char* source) {
+    if (gApp.ffbCurrentlyKilled || gApp.heldDev != nullptr) {
+        ActionRestoreNormalFfb(source);
+    } else {
+        std::string title = std::string(source) + ": KILL FFB 0%";
+        ActionSmartKillOrCustom(false, title.c_str(), false);
+    }
 }
 
 std::string BuildDiagnosticsText() {
     std::ostringstream diag;
-    diag << "=== TM FFB ZERO v1.0.3 DIAGNOSTICS (VID 0x044F ONLY) ===\r\n";
+    diag << "=== TM FFB ZERO " << kAppVersion << " DIAGNOSTICS (VID 0x044F ONLY) ===\r\n";
+    diag << "Config file: " << gApp.configPath << "\r\n";
     diag << "DirectInput Thrustmaster devices: " << gApp.devices.size() << "\r\n";
 
     for (size_t i = 0; i < gApp.devices.size(); ++i) {
@@ -903,7 +1092,6 @@ std::string BuildDiagnosticsText() {
         diag << "\r\n      Path: " << e.path << "\r\n";
     }
     diag << "=== END DIAGNOSTICS ===";
-
     return diag.str();
 }
 
@@ -923,7 +1111,6 @@ std::string GetWindowTextString(HWND h) {
     return s;
 }
 
-// The app stores UI text as Windows-1252 (ANSI). Convert to UTF-8 for URLs.
 std::string AnsiToUtf8(const std::string& ansi) {
     if (ansi.empty()) return {};
     int wn = MultiByteToWideChar(CP_ACP, 0, ansi.data(), static_cast<int>(ansi.size()), nullptr, 0);
@@ -955,9 +1142,8 @@ std::string PercentEncode(const std::string& in) {
     return out;
 }
 
-constexpr size_t kMaxIssueUrlLength = 3000;
-
 void ActionReportIssue() {
+    constexpr size_t kMaxIssueUrlLength = 3000;
     const std::string diag = BuildDiagnosticsText();
     const std::string logText = GetWindowTextString(gApp.editLog);
 
@@ -968,14 +1154,12 @@ void ActionReportIssue() {
     }
 
     std::string full = diag;
-    if (!logText.empty()) {
-        full += "\r\n\r\n=== TELEMETRY LOG ===\r\n" + logText;
-    }
+    if (!logText.empty()) full += "\r\n\r\n=== TELEMETRY LOG ===\r\n" + logText;
     bool copied = CopyTextToClipboard(gApp.hwnd, full);
 
-    const std::string title = "TM FFB ZERO v1.0.3 issue: " + wheel;
+    const std::string title = std::string("TM FFB ZERO ") + kAppVersion + " issue: " + wheel;
     const std::string intro =
-        "**App version:** v1.0.3\n"
+        std::string("**App version:** ") + kAppVersion + "\n"
         "**Wheel:** " + wheel + "\n\n"
         "### What happened?\n\n"
         "_Describe the problem here (what you clicked, what you expected, what the wheel did)._\n\n"
@@ -993,8 +1177,9 @@ void ActionReportIssue() {
     for (char c : details) if (c != '\r') norm.push_back(c);
     details.swap(norm);
 
+    const std::string fence(3, static_cast<char>(96));
     auto buildBody = [&](const std::string& d, bool truncated) {
-        return intro + "```" "text\n" + d + "\n" "```" + (truncated ? truncNote : std::string()) + outro;
+        return intro + fence + "text\n" + d + "\n" + fence + (truncated ? truncNote : std::string()) + outro;
     };
 
     std::string url = prefix + PercentEncode(buildBody(details, false));
@@ -1016,17 +1201,141 @@ void ActionReportIssue() {
         << "  Full diagnostics" << (logText.empty() ? "" : " + telemetry log")
         << (copied ? " copied to clipboard." : ": [!] could not open clipboard.") << "\n"
         << "  Issue URL length: " << url.size() << " chars"
-        << (truncated ? " (diagnostics truncated in URL; full text is in the clipboard)" : "") << "\n";
+        << (truncated ? " (truncated in URL; full text in clipboard)" : "") << "\n";
 
     HINSTANCE res = ShellExecuteA(gApp.hwnd, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     INT_PTR code = reinterpret_cast<INT_PTR>(res);
     if (code > 32) {
-        log << "  ==> Opened the pre-filled GitHub issue page in your default browser. Review it and click Submit.";
+        log << "  ==> Opened pre-filled GitHub issue page in your default browser.";
     } else {
         log << "  [FAIL] ShellExecuteA returned " << code
-            << ". Open https://github.com/1immortal/tm-ffb-zero/issues/new manually and paste the diagnostics from your clipboard.";
+            << ". Open https://github.com/1immortal/tm-ffb-zero/issues/new manually and paste from clipboard.";
     }
     AppendLog(log.str());
+}
+
+// -----------------------------------------------------------------------------
+// System Tray & Global Hotkey
+// -----------------------------------------------------------------------------
+
+void AddTrayIcon(HWND hwnd) {
+    if (gApp.trayAdded) return;
+    NOTIFYICONDATAA nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd;
+    nid.uID = kTrayIconId;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAYICON;
+    nid.hIcon = LoadIconA(GetModuleHandleA(nullptr), MAKEINTRESOURCEA(kAppIconId));
+    std::snprintf(nid.szTip, sizeof(nid.szTip), "TM FFB ZERO %s (Unofficial)", kAppVersion);
+    gApp.trayAdded = Shell_NotifyIconA(NIM_ADD, &nid) != FALSE;
+}
+
+void RemoveTrayIcon(HWND hwnd) {
+    if (!gApp.trayAdded) return;
+    NOTIFYICONDATAA nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd;
+    nid.uID = kTrayIconId;
+    Shell_NotifyIconA(NIM_DELETE, &nid);
+    gApp.trayAdded = false;
+}
+
+void ShowFromTray(HWND hwnd) {
+    ShowWindow(hwnd, SW_SHOW);
+    ShowWindow(hwnd, SW_RESTORE);
+    SetForegroundWindow(hwnd);
+}
+
+void HideToTray(HWND hwnd) {
+    AddTrayIcon(hwnd);
+    ShowWindow(hwnd, SW_HIDE);
+}
+
+void ApplyHotkeySetting(HWND hwnd, bool logChange) {
+    if (gApp.hotkeyRegistered) {
+        UnregisterHotKey(hwnd, kHotkeyToggleId);
+        gApp.hotkeyRegistered = false;
+    }
+    if (gApp.cfg.hotkeyEnabled) {
+        if (RegisterHotKey(hwnd, kHotkeyToggleId, MOD_CONTROL | MOD_ALT, 'F')) {
+            gApp.hotkeyRegistered = true;
+            if (logChange) AppendLog("Global hotkey registered: Ctrl+Alt+F toggles FFB (0% / Restore).");
+        } else {
+            gApp.cfg.hotkeyEnabled = false;
+            if (gApp.chkHotkey) InvalidateRect(gApp.chkHotkey, nullptr, FALSE);
+            if (logChange) AppendLog("[!] Could not register Ctrl+Alt+F hotkey (may be used by another app).");
+        }
+    } else if (logChange) {
+        AppendLog("Global hotkey Ctrl+Alt+F disabled.");
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Per-Game Process Watcher (2s polling via CreateToolhelp32Snapshot)
+// -----------------------------------------------------------------------------
+
+std::string FindRunningWatchedGame() {
+    if (gApp.cfg.watchedGames.empty()) return {};
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return {};
+
+    std::vector<std::string> targets;
+    targets.reserve(gApp.cfg.watchedGames.size());
+    for (const auto& g : gApp.cfg.watchedGames) targets.push_back(ToLowerAscii(g));
+
+    PROCESSENTRY32 pe{};
+    pe.dwSize = sizeof(pe);
+    std::string found;
+    if (Process32First(snap, &pe)) {
+        do {
+            std::string exe = ToLowerAscii(pe.szExeFile);
+            for (size_t i = 0; i < targets.size(); ++i) {
+                if (exe == targets[i]) {
+                    found = gApp.cfg.watchedGames[i];
+                    break;
+                }
+            }
+            if (!found.empty()) break;
+        } while (Process32Next(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+void PollGameWatcher() {
+    if (!gApp.cfg.watcherEnabled || gApp.cfg.watchedGames.empty()) return;
+    std::string running = FindRunningWatchedGame();
+    if (!running.empty() && !gApp.watchedGameRunning) {
+        gApp.watchedGameRunning = true;
+        gApp.activeGameName = running;
+        std::string hdr = "GAME WATCHER TRIGGERED: " + running;
+        ActionSmartKillOrCustom(gApp.cfg.watcherUseCustom, hdr.c_str(), true);
+    } else if (running.empty() && gApp.watchedGameRunning) {
+        std::string prev = gApp.activeGameName;
+        gApp.watchedGameRunning = false;
+        gApp.activeGameName.clear();
+        if (gApp.cfg.watcherAutoRestore) {
+            std::string reason = "Game exited: " + prev;
+            ActionRestoreNormalFfb(reason.c_str());
+        } else {
+            AppendLog("Watched game exited (" + prev + "). Auto-restore is disabled.");
+            if (!gApp.heldDev) {
+                SetStatus(gApp.devices.empty() ? StatusState::NoWheel : StatusState::Ready);
+            }
+        }
+    }
+}
+
+void UpdateWatcherTimer(HWND hwnd) {
+    KillTimer(hwnd, IDT_GAME_WATCHER);
+    if (gApp.cfg.watcherEnabled && !gApp.cfg.watchedGames.empty()) {
+        SetTimer(hwnd, IDT_GAME_WATCHER, 2000, nullptr);
+    } else {
+        gApp.watchedGameRunning = false;
+        gApp.activeGameName.clear();
+    }
+    UpdateProfilesButtonLabel();
 }
 
 // -----------------------------------------------------------------------------
@@ -1045,11 +1354,69 @@ void FillRoundedRect(HDC hdc, const RECT& rc, int radius, COLORREF fill, COLORRE
     DeleteObject(pen);
 }
 
-void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
-    if (!dis) return;
+bool IsCheckboxControl(int id) {
+    return id == IDC_CHK_TRAY || id == IDC_CHK_HOTKEY || id == IDC_CHK_AUTO_APPLY ||
+           id == IDC_PROF_ENABLE || id == IDC_PROF_USE_CUSTOM || id == IDC_PROF_AUTORESTORE;
+}
+
+bool GetCheckboxState(int id) {
+    switch (id) {
+        case IDC_CHK_TRAY:         return gApp.cfg.minimizeToTray;
+        case IDC_CHK_HOTKEY:       return gApp.cfg.hotkeyEnabled;
+        case IDC_CHK_AUTO_APPLY:   return gApp.cfg.autoApplyOnConnect;
+        case IDC_PROF_ENABLE:      return gApp.cfg.watcherEnabled;
+        case IDC_PROF_USE_CUSTOM:  return gApp.cfg.watcherUseCustom;
+        case IDC_PROF_AUTORESTORE: return gApp.cfg.watcherAutoRestore;
+        default: return false;
+    }
+}
+
+void DrawOwnerCheckbox(const DRAWITEMSTRUCT* dis) {
     HDC hdc = dis->hDC;
     RECT rc = dis->rcItem;
     int id = static_cast<int>(dis->CtlID);
+    bool checked = GetCheckboxState(id);
+    bool hovered = (gApp.hoveredBtnId == id);
+
+    FillRect(hdc, &rc, gApp.brushCard);
+
+    int boxSz = S(16);
+    int boxY = (rc.top + rc.bottom - boxSz) / 2;
+    RECT boxRc{rc.left + S(2), boxY, rc.left + S(2) + boxSz, boxY + boxSz};
+    COLORREF boxFill = checked ? kColRed : kColLogBg;
+    COLORREF boxBorder = checked ? kColRedHover : (hovered ? kColTextSilver : kColBtnBorder);
+    FillRoundedRect(hdc, boxRc, S(4), boxFill, boxBorder, S(1));
+
+    if (checked) {
+        HPEN pen = CreatePen(PS_SOLID, std::max(2, S(2)), kColTextPrimary);
+        HGDIOBJ op = SelectObject(hdc, pen);
+        MoveToEx(hdc, boxRc.left + S(3), boxRc.top + S(8), nullptr);
+        LineTo(hdc, boxRc.left + S(6), boxRc.top + S(11));
+        LineTo(hdc, boxRc.left + S(12), boxRc.top + S(5));
+        SelectObject(hdc, op);
+        DeleteObject(pen);
+    }
+
+    char text[128]{};
+    GetWindowTextA(dis->hwndItem, text, sizeof(text));
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, hovered ? kColTextPrimary : kColTextSilver);
+    HGDIOBJ oldF = SelectObject(hdc, gApp.fontUi);
+    RECT tr{boxRc.right + S(8), rc.top, rc.right, rc.bottom};
+    DrawTextA(hdc, text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(hdc, oldF);
+}
+
+void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
+    if (!dis) return;
+    int id = static_cast<int>(dis->CtlID);
+    if (IsCheckboxControl(id)) {
+        DrawOwnerCheckbox(dis);
+        return;
+    }
+
+    HDC hdc = dis->hDC;
+    RECT rc = dis->rcItem;
     bool pressed = (dis->itemState & ODS_SELECTED) != 0;
     bool focused = (dis->itemState & ODS_FOCUS) != 0;
     bool hovered = (gApp.hoveredBtnId == id);
@@ -1061,11 +1428,20 @@ void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
     bool hasLeftAccent = false;
     COLORREF accentCol = kColRed;
 
-    if (id == IDC_BTN_RAWHID) {
+    if (id == IDC_BTN_RAWHID || id == IDC_PROF_SAVE) {
         bg = pressed ? kColRedPress : (hovered ? kColRedHover : kColRed);
         border = pressed ? kColRedPress : RGB(255, 86, 78);
-        font = gApp.fontBtnPrimary;
+        font = (id == IDC_BTN_RAWHID) ? gApp.fontBtnPrimary : gApp.fontUiBold;
     } else if (id == IDC_BTN_DI_HOLD && gApp.heldDev != nullptr) {
+        bg = pressed ? RGB(8, 38, 24) : (hovered ? kColGreenBgHover : kColGreenBg);
+        border = kColGreen;
+        textCol = kColGreen;
+    } else if (id == IDC_BTN_APPLY_CUSTOM) {
+        bg = pressed ? kColBtnPress : (hovered ? kColBtnHover : kColBtnBg);
+        border = hovered ? kColCyan : kColBtnBorder;
+        hasLeftAccent = true;
+        accentCol = kColCyan;
+    } else if (id == IDC_BTN_PROFILES && gApp.cfg.watcherEnabled) {
         bg = pressed ? RGB(8, 38, 24) : (hovered ? kColGreenBgHover : kColGreenBg);
         border = kColGreen;
         textCol = kColGreen;
@@ -1088,14 +1464,11 @@ void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
         }
     }
 
-    if (focused && id != IDC_BTN_RAWHID) {
-        border = RGB(225, 6, 0);
+    if (focused && id != IDC_BTN_RAWHID && id != IDC_PROF_SAVE) {
+        border = kColRed;
     }
 
-    // Clear corners with card background
-    HBRUSH cardBr = (id == IDC_BTN_CLEAR) ? gApp.brushCard : gApp.brushCard;
-    FillRect(hdc, &rc, cardBr);
-
+    FillRect(hdc, &rc, gApp.brushCard);
     FillRoundedRect(hdc, rc, S(8), bg, border, S(1));
 
     if (hasLeftAccent) {
@@ -1107,14 +1480,13 @@ void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
 
     char text[128]{};
     GetWindowTextA(dis->hwndItem, text, sizeof(text));
-
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, textCol);
     HGDIOBJ oldFont = SelectObject(hdc, font);
 
     RECT textRc = rc;
     if (pressed) OffsetRect(&textRc, 0, S(1));
-    DrawTextA(hdc, text, -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DrawTextA(hdc, text, -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(hdc, oldFont);
 }
 
@@ -1139,7 +1511,7 @@ void DrawOwnerComboItem(const DRAWITEMSTRUCT* dis) {
             RECT tr = rc;
             tr.left += S(8);
             tr.right -= S(6);
-            DrawTextA(hdc, buf, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            DrawTextA(hdc, buf, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             SelectObject(hdc, oldF);
         }
     }
@@ -1175,37 +1547,34 @@ void PaintMainWindow(HWND hwnd, HDC hdcScreen) {
     int H = client.bottom - client.top;
     if (W <= 0 || H <= 0) return;
 
-    // Double-buffered painting for zero flicker
     HDC hdc = CreateCompatibleDC(hdcScreen);
     HBITMAP bmp = CreateCompatibleBitmap(hdcScreen, W, H);
     HGDIOBJ oldBmp = SelectObject(hdc, bmp);
 
-    // 1. Deep carbon background
+    // 1. Carbon background
     FillRect(hdc, &client, gApp.brushBg);
 
-    // 2. Racing Header Banner (top 84px)
-    int headerH = S(84);
+    // 2. Racing Header Banner (top 78px)
+    int headerH = S(78);
     RECT headerRc{0, 0, W, headerH};
     HBRUSH hdrBr = CreateSolidBrush(kColHeaderBg);
     FillRect(hdc, &headerRc, hdrBr);
     DeleteObject(hdrBr);
 
-    // Diagonal motorsport accent stripes in header
     {
         HBRUSH stBr = CreateSolidBrush(kColStripe);
         HPEN nullPen = CreatePen(PS_NULL, 0, 0);
         HGDIOBJ ob = SelectObject(hdc, stBr);
         HGDIOBJ op = SelectObject(hdc, nullPen);
 
-        POINT p1[4] = {{W - S(230), 0}, {W - S(190), 0}, {W - S(220), headerH}, {W - S(260), headerH}};
-        POINT p2[4] = {{W - S(175), 0}, {W - S(155), 0}, {W - S(185), headerH}, {W - S(205), headerH}};
+        POINT p1[4] = {{W - S(235), 0}, {W - S(195), 0}, {W - S(225), headerH}, {W - S(265), headerH}};
+        POINT p2[4] = {{W - S(180), 0}, {W - S(160), 0}, {W - S(190), headerH}, {W - S(210), headerH}};
         Polygon(hdc, p1, 4);
         Polygon(hdc, p2, 4);
 
-        // Crisp racing-red slash on the left of title
         HBRUSH redBr = CreateSolidBrush(kColRed);
         SelectObject(hdc, redBr);
-        POINT slash[4] = {{S(20), S(20)}, {S(28), S(20)}, {S(20), S(62)}, {S(12), S(62)}};
+        POINT slash[4] = {{S(20), S(18)}, {S(28), S(18)}, {S(20), S(58)}, {S(12), S(58)}};
         Polygon(hdc, slash, 4);
 
         SelectObject(hdc, ob);
@@ -1215,38 +1584,39 @@ void PaintMainWindow(HWND hwnd, HDC hdcScreen) {
         DeleteObject(nullPen);
     }
 
-    // Top 4px solid Racing Red bar
     RECT topBar{0, 0, W, S(4)};
     HBRUSH topRed = CreateSolidBrush(kColRed);
     FillRect(hdc, &topBar, topRed);
     DeleteObject(topRed);
 
-    // Header bottom divider line
     RECT hdrDiv{0, headerH - S(1), W, headerH};
     HBRUSH divBr = CreateSolidBrush(kColCardBorder);
     FillRect(hdc, &hdrDiv, divBr);
     DeleteObject(divBr);
 
-    // Title: "TM FFB " (white) + "ZERO" (racing red)
     SetBkMode(hdc, TRANSPARENT);
     HGDIOBJ oldFont = SelectObject(hdc, gApp.fontTitle);
     const char* part1 = "TM FFB ";
     const char* part2 = "ZERO";
-    SIZE sz1{};
+    SIZE sz1{}, sz2{};
     GetTextExtentPoint32A(hdc, part1, static_cast<int>(std::strlen(part1)), &sz1);
+    GetTextExtentPoint32A(hdc, part2, static_cast<int>(std::strlen(part2)), &sz2);
 
     SetTextColor(hdc, kColTextPrimary);
-    TextOutA(hdc, S(38), S(16), part1, static_cast<int>(std::strlen(part1)));
+    TextOutA(hdc, S(38), S(14), part1, static_cast<int>(std::strlen(part1)));
     SetTextColor(hdc, kColRed);
-    TextOutA(hdc, S(38) + sz1.cx, S(16), part2, static_cast<int>(std::strlen(part2)));
+    TextOutA(hdc, S(38) + sz1.cx, S(14), part2, static_cast<int>(std::strlen(part2)));
 
-    // Subtitle
+    SelectObject(hdc, gApp.fontSmall);
+    SetTextColor(hdc, kColTextMuted);
+    TextOutA(hdc, S(38) + sz1.cx + sz2.cx + S(8), S(26), kAppVersion, static_cast<int>(std::strlen(kAppVersion)));
+
     SelectObject(hdc, gApp.fontSubtitle);
     SetTextColor(hdc, kColTextSilver);
     const char* sub = "Force Feedback Killswitch for Thrustmaster Wheels";
-    TextOutA(hdc, S(38), S(52), sub, static_cast<int>(std::strlen(sub)));
+    TextOutA(hdc, S(38), S(48), sub, static_cast<int>(std::strlen(sub)));
 
-    // Live Status Pill (top right)
+    // Live Status Pill
     {
         const char* pillText = "NO WHEEL";
         COLORREF dotCol = kColAmber;
@@ -1255,8 +1625,7 @@ void PaintMainWindow(HWND hwnd, HDC hdcScreen) {
         COLORREF pillFg = kColAmber;
 
         switch (gApp.status) {
-            case StatusState::NoWheel:
-                break;
+            case StatusState::NoWheel: break;
             case StatusState::Ready:
                 pillText = "READY";
                 dotCol = kColCyan;
@@ -1271,6 +1640,13 @@ void PaintMainWindow(HWND hwnd, HDC hdcScreen) {
                 pillBg = kColGreenBg;
                 pillFg = kColGreen;
                 break;
+            case StatusState::CustomFfb:
+                pillText = "CUSTOM FFB";
+                dotCol = kColCyan;
+                pillBorder = kColCyan;
+                pillBg = RGB(14, 38, 56);
+                pillFg = kColCyan;
+                break;
             case StatusState::LockActive:
                 pillText = "LOCK ACTIVE";
                 dotCol = kColGreen;
@@ -1278,12 +1654,18 @@ void PaintMainWindow(HWND hwnd, HDC hdcScreen) {
                 pillBg = kColGreenBg;
                 pillFg = kColGreen;
                 break;
+            case StatusState::GameWatchActive:
+                pillText = "GAME ACTIVE";
+                dotCol = kColGreen;
+                pillBorder = kColGreen;
+                pillBg = kColGreenBg;
+                pillFg = kColGreen;
+                break;
         }
 
-        RECT pillRc{W - S(156), S(28), W - S(20), S(58)};
+        RECT pillRc{W - S(156), S(24), W - S(18), S(54)};
         FillRoundedRect(hdc, pillRc, S(15), pillBg, pillBorder, S(1));
 
-        // LED dot
         int dotD = S(8);
         int dotX = pillRc.left + S(14);
         int dotY = (pillRc.top + pillRc.bottom - dotD) / 2;
@@ -1305,29 +1687,23 @@ void PaintMainWindow(HWND hwnd, HDC hdcScreen) {
         DrawTextA(hdc, pillText, -1, &ptr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
 
-    // Helper for card section headers
     auto drawCard = [&](int x, int y, int w, int h, const char* title) {
         RECT cr{x, y, x + w, y + h};
         FillRoundedRect(hdc, cr, S(10), kColCard, kColCardBorder, S(1));
-
-        // Small racing-red accent pip next to section title
-        RECT pip{x + S(14), y + S(13), x + S(17), y + S(25)};
+        RECT pip{x + S(14), y + S(12), x + S(17), y + S(23)};
         HBRUSH pbr = CreateSolidBrush(kColRed);
         FillRect(hdc, &pip, pbr);
         DeleteObject(pbr);
-
         SelectObject(hdc, gApp.fontSection);
         SetTextColor(hdc, kColTextSilver);
-        TextOutA(hdc, x + S(24), y + S(11), title, static_cast<int>(std::strlen(title)));
+        TextOutA(hdc, x + S(24), y + S(10), title, static_cast<int>(std::strlen(title)));
     };
 
-    int pad = S(18);
+    int pad = S(16);
     int cardW = W - pad * 2;
 
-    // 3. Device Card
-    drawCard(pad, S(98), cardW, S(96), "THRUSTMASTER WHEEL  (VID 0x044F ONLY)");
-
-    // Device capability sub-line inside Device Card
+    // Card 1: Wheel
+    drawCard(pad, S(90), cardW, S(88), "THRUSTMASTER WHEEL  (VID 0x044F ONLY)");
     SelectObject(hdc, gApp.fontSmall);
     const DeviceInfo* sel = CurrentDevice();
     if (sel) {
@@ -1338,25 +1714,50 @@ void PaintMainWindow(HWND hwnd, HDC hdcScreen) {
              << "   \x95   Raw HID 0x60: " << ((spec && spec->rawHid0x60Supported) ? "VERIFIED" : "NOT VERIFIED (use DirectInput)");
         SetTextColor(hdc, (spec && spec->rawHid0x60Supported) ? kColGreen : kColTextSilver);
         std::string s = info.str();
-        RECT ir{pad + S(14), S(168), pad + cardW - S(14), S(188)};
-        DrawTextA(hdc, s.c_str(), -1, &ir, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        RECT ir{pad + S(14), S(156), pad + cardW - S(14), S(174)};
+        DrawTextA(hdc, s.c_str(), -1, &ir, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     } else {
         SetTextColor(hdc, kColTextMuted);
         const char* hint = "Plug in your Thrustmaster wheel in PC mode, let it calibrate, then click RESCAN.";
-        RECT ir{pad + S(14), S(168), pad + cardW - S(14), S(188)};
-        DrawTextA(hdc, hint, -1, &ir, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        RECT ir{pad + S(14), S(156), pad + cardW - S(14), S(174)};
+        DrawTextA(hdc, hint, -1, &ir, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
-    // 4. Actions Card
-    drawCard(pad, S(206), cardW, S(164), "FORCE FEEDBACK CONTROLS");
+    // Card 2: Force Feedback Controls
+    drawCard(pad, S(188), cardW, S(154), "FORCE FEEDBACK CONTROLS");
 
-    // 5. Telemetry Log Card
-    int footerH = S(34);
-    int logCardY = S(382);
-    int logCardH = H - footerH - logCardY - S(12);
+    // Card 3: Custom Strength (Raw HID)
+    drawCard(pad, S(352), cardW, S(88), "CUSTOM STRENGTH  (RAW HID 0x60)");
+    {
+        SelectObject(hdc, gApp.fontUi);
+        SetTextColor(hdc, kColTextSilver);
+        RECT lbl1{pad + S(14), S(380), pad + S(98), S(404)};
+        RECT lbl2{pad + S(14), S(408), pad + S(98), S(432)};
+        DrawTextA(hdc, "FFB Gain", -1, &lbl1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextA(hdc, "Auto-Center", -1, &lbl2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        char gBuf[16], aBuf[16];
+        std::snprintf(gBuf, sizeof(gBuf), "%d%%", gApp.cfg.customGain);
+        std::snprintf(aBuf, sizeof(aBuf), "%d%%", gApp.cfg.customAutocenter);
+        SelectObject(hdc, gApp.fontUiBold);
+        SetTextColor(hdc, kColCyan);
+        int valX = pad + cardW - S(196);
+        RECT v1{valX, S(380), valX + S(44), S(404)};
+        RECT v2{valX, S(408), valX + S(44), S(432)};
+        DrawTextA(hdc, gBuf, -1, &v1, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextA(hdc, aBuf, -1, &v2, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    // Card 4: Automation, Tray & Profiles
+    drawCard(pad, S(450), cardW, S(64), "AUTOMATION, TRAY & GAME PROFILES");
+
+    // Card 5: Telemetry Log
+    int footerH = S(32);
+    int logCardY = S(524);
+    int logCardH = H - footerH - logCardY - S(10);
     drawCard(pad, logCardY, cardW, logCardH, "TELEMETRY LOG");
 
-    // 6. Always-visible Unofficial Footer Disclaimer
+    // Footer Disclaimer
     RECT footRc{0, H - footerH, W, H};
     HBRUSH fbr = CreateSolidBrush(kColFooterBg);
     FillRect(hdc, &footRc, fbr);
@@ -1373,7 +1774,6 @@ void PaintMainWindow(HWND hwnd, HDC hdcScreen) {
     DrawTextA(hdc, disc, -1, &footRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     SelectObject(hdc, oldFont);
-
     BitBlt(hdcScreen, 0, 0, W, H, hdc, 0, 0, SRCCOPY);
     SelectObject(hdc, oldBmp);
     DeleteObject(bmp);
@@ -1405,9 +1805,7 @@ void CreateFontsAndBrushes() {
 }
 
 void DestroyFontsAndBrushes() {
-    auto delObj = [](auto& h) {
-        if (h) { DeleteObject(h); h = nullptr; }
-    };
+    auto delObj = [](auto& h) { if (h) { DeleteObject(h); h = nullptr; } };
     delObj(gApp.fontTitle);
     delObj(gApp.fontSubtitle);
     delObj(gApp.fontSection);
@@ -1475,16 +1873,280 @@ void CreateTooltips(HWND hwnd) {
         "Blocks games from taking FFB control; works best with games/mappers (like x360ce) that read "
         "steering non-exclusively. Click again to release.");
     AddTooltip(gApp.btnRestore,
-        "Resets the DirectInput FFB state, re-enables motor actuators, sets gain back to 100%, "
-        "and turns auto-center back on.");
+        "Restores Raw HID (100% gain, default auto-center) on supported wheels and resets the DirectInput "
+        "FFB state (actuators on, 100% gain, auto-center on).");
     AddTooltip(gApp.btnDiag,
         "Prints full DirectInput capabilities, current gain/autocenter settings, and all Thrustmaster "
         "HID interfaces to the log and copies everything to your clipboard for troubleshooting.");
     AddTooltip(gApp.btnReport,
         "Opens a pre-filled GitHub issue on 1immortal/tm-ffb-zero in your browser with your wheel info, "
         "app version, and diagnostics. Also copies full diagnostics to your clipboard.");
+    AddTooltip(gApp.sliderGain,
+        "Custom global Force Feedback gain (0% to 100%) sent via Raw HID Report 0x60. "
+        "Lets you go below the official Thrustmaster 20% minimum (e.g. 5% or 10%).");
+    AddTooltip(gApp.sliderAutocenter,
+        "Custom auto-center spring strength (0% to 100%) sent via Raw HID Report 0x60.");
+    AddTooltip(gApp.btnApplyCustom,
+        "Sends the FFB Gain and Auto-Center slider values to your Thrustmaster wheel via Raw HID (0x60) "
+        "and saves them to config.");
+    AddTooltip(gApp.chkTray,
+        "When enabled, minimizing TM FFB ZERO hides it to the Windows system tray. "
+        "Double-click the tray icon to restore, or right-click to toggle FFB / Exit.");
+    AddTooltip(gApp.chkHotkey,
+        "Registers global hotkey Ctrl+Alt+F to toggle between 0% FFB and Restored 100% FFB mid-game "
+        "without alt-tabbing.");
+    AddTooltip(gApp.chkAutoApply,
+        "Automatically applies 0% (or your Custom slider values if >0%) on app startup and whenever "
+        "a Thrustmaster wheel is plugged in.");
+    AddTooltip(gApp.btnProfiles,
+        "Configure per-game auto-profiles: watch for specific game .exe processes every 2 seconds "
+        "to automatically kill FFB on launch and restore FFB when the game exits.");
     AddTooltip(gApp.btnClear, "Clears the telemetry log.");
 }
+
+// -----------------------------------------------------------------------------
+// Game Profiles Modal Dialog (Dark Motorsport Theme)
+// -----------------------------------------------------------------------------
+
+struct ProfilesDlgState {
+    HWND hwnd = nullptr;
+    HWND list = nullptr;
+    HWND edit = nullptr;
+    HWND chkEnable = nullptr;
+    HWND chkCustom = nullptr;
+    HWND chkRestore = nullptr;
+};
+
+ProfilesDlgState gProfDlg;
+
+void PopulateProfilesList() {
+    if (!gProfDlg.list) return;
+    SendMessageA(gProfDlg.list, LB_RESETCONTENT, 0, 0);
+    for (const auto& g : gApp.cfg.watchedGames) {
+        SendMessageA(gProfDlg.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(g.c_str()));
+    }
+}
+
+void AddGameToProfiles(const std::string& rawName) {
+    std::string name = TrimAscii(rawName);
+    size_t slash = name.find_last_of("\\/");
+    if (slash != std::string::npos) name = name.substr(slash + 1);
+    if (name.empty()) return;
+    if (ToLowerAscii(name).find(".exe") == std::string::npos) name += ".exe";
+
+    std::string low = ToLowerAscii(name);
+    for (const auto& existing : gApp.cfg.watchedGames) {
+        if (ToLowerAscii(existing) == low) return;
+    }
+    gApp.cfg.watchedGames.push_back(name);
+    PopulateProfilesList();
+}
+
+LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CREATE: {
+            gProfDlg.hwnd = hwnd;
+            TryEnableDarkTitleBar(hwnd);
+
+            RECT cr{};
+            GetClientRect(hwnd, &cr);
+            int W = cr.right - cr.left;
+            int pad = S(16);
+            int innerW = W - pad * 2;
+
+            gProfDlg.chkEnable = CreateOwnerBtn(
+                hwnd, "Enable Game Watcher (checks every 2 seconds)", IDC_PROF_ENABLE,
+                pad + S(8), S(20), innerW - S(16), S(24));
+            gProfDlg.chkCustom = CreateOwnerBtn(
+                hwnd, "Apply Custom Slider Values (unchecked = 0% FFB)", IDC_PROF_USE_CUSTOM,
+                pad + S(8), S(48), innerW - S(16), S(24));
+            gProfDlg.chkRestore = CreateOwnerBtn(
+                hwnd, "Auto-restore normal FFB when all watched games exit", IDC_PROF_AUTORESTORE,
+                pad + S(8), S(76), innerW - S(16), S(24));
+
+            gProfDlg.list = CreateWindowExA(
+                WS_EX_CLIENTEDGE, "LISTBOX", "",
+                WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY,
+                pad + S(8), S(128), innerW - S(16), S(120),
+                hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROF_LIST)),
+                GetModuleHandleA(nullptr), nullptr);
+            SendMessageA(gProfDlg.list, WM_SETFONT, reinterpret_cast<WPARAM>(gApp.fontUi), TRUE);
+            PopulateProfilesList();
+
+            int btnW = S(86);
+            int gap = S(8);
+            int editW = innerW - S(16) - btnW * 2 - gap * 2;
+            gProfDlg.edit = CreateWindowExA(
+                WS_EX_CLIENTEDGE, "EDIT", "",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                pad + S(8), S(258), editW, S(28),
+                hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROF_EDIT)),
+                GetModuleHandleA(nullptr), nullptr);
+            SendMessageA(gProfDlg.edit, WM_SETFONT, reinterpret_cast<WPARAM>(gApp.fontUi), TRUE);
+            SendMessageA(gProfDlg.edit, EM_SETCUEBANNER, TRUE,
+                         reinterpret_cast<LPARAM>(L"e.g. ParkingSimulator.exe"));
+
+            CreateOwnerBtn(hwnd, "ADD", IDC_PROF_ADD,
+                           pad + S(8) + editW + gap, S(258), btnW, S(28));
+            CreateOwnerBtn(hwnd, "BROWSE...", IDC_PROF_BROWSE,
+                           pad + S(8) + editW + gap * 2 + btnW, S(258), btnW, S(28));
+
+            CreateOwnerBtn(hwnd, "REMOVE SELECTED", IDC_PROF_REMOVE,
+                           pad + S(8), S(298), S(150), S(32));
+            CreateOwnerBtn(hwnd, "SAVE & CLOSE", IDC_PROF_SAVE,
+                           W - pad - S(148), S(298), S(140), S(32));
+            return 0;
+        }
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT cr{};
+            GetClientRect(hwnd, &cr);
+            FillRect(hdc, &cr, gApp.brushBg);
+
+            RECT topBar{0, 0, cr.right, S(4)};
+            HBRUSH rb = CreateSolidBrush(kColRed);
+            FillRect(hdc, &topBar, rb);
+            DeleteObject(rb);
+
+            int pad = S(16);
+            RECT card{pad, S(12), cr.right - pad, cr.bottom - S(14)};
+            FillRoundedRect(hdc, card, S(10), kColCard, kColCardBorder, S(1));
+
+            SetBkMode(hdc, TRANSPARENT);
+            HGDIOBJ of = SelectObject(hdc, gApp.fontSection);
+            SetTextColor(hdc, kColTextSilver);
+            const char* lbl = "WATCHED GAME EXECUTABLES (.EXE)";
+            TextOutA(hdc, pad + S(10), S(108), lbl, static_cast<int>(std::strlen(lbl)));
+            SelectObject(hdc, of);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+
+        case WM_DRAWITEM:
+            DrawOwnerButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lp));
+            return TRUE;
+
+        case WM_CTLCOLORLISTBOX:
+        case WM_CTLCOLOREDIT: {
+            HDC hdc = reinterpret_cast<HDC>(wp);
+            SetTextColor(hdc, kColTextPrimary);
+            SetBkColor(hdc, kColLogBg);
+            return reinterpret_cast<LRESULT>(gApp.brushLogBg);
+        }
+
+        case WM_COMMAND: {
+            int id = LOWORD(wp);
+            if (HIWORD(wp) == BN_CLICKED) {
+                switch (id) {
+                    case IDC_PROF_ENABLE:
+                        gApp.cfg.watcherEnabled = !gApp.cfg.watcherEnabled;
+                        InvalidateRect(gProfDlg.chkEnable, nullptr, FALSE);
+                        break;
+                    case IDC_PROF_USE_CUSTOM:
+                        gApp.cfg.watcherUseCustom = !gApp.cfg.watcherUseCustom;
+                        InvalidateRect(gProfDlg.chkCustom, nullptr, FALSE);
+                        break;
+                    case IDC_PROF_AUTORESTORE:
+                        gApp.cfg.watcherAutoRestore = !gApp.cfg.watcherAutoRestore;
+                        InvalidateRect(gProfDlg.chkRestore, nullptr, FALSE);
+                        break;
+                    case IDC_PROF_ADD: {
+                        std::string txt = GetWindowTextString(gProfDlg.edit);
+                        AddGameToProfiles(txt);
+                        SetWindowTextA(gProfDlg.edit, "");
+                        break;
+                    }
+                    case IDC_PROF_BROWSE: {
+                        char fileBuf[MAX_PATH]{};
+                        OPENFILENAMEA ofn{};
+                        ofn.lStructSize = sizeof(ofn);
+                        ofn.hwndOwner = hwnd;
+                        ofn.lpstrFilter = "Game Executables (*.exe)\0*.exe\0All Files (*.*)\0*.*\0";
+                        ofn.lpstrFile = fileBuf;
+                        ofn.nMaxFile = MAX_PATH;
+                        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+                        if (GetOpenFileNameA(&ofn)) {
+                            AddGameToProfiles(fileBuf);
+                        }
+                        break;
+                    }
+                    case IDC_PROF_REMOVE: {
+                        int sel = static_cast<int>(SendMessageA(gProfDlg.list, LB_GETCURSEL, 0, 0));
+                        if (sel >= 0 && sel < static_cast<int>(gApp.cfg.watchedGames.size())) {
+                            gApp.cfg.watchedGames.erase(gApp.cfg.watchedGames.begin() + sel);
+                            PopulateProfilesList();
+                        }
+                        break;
+                    }
+                    case IDC_PROF_SAVE:
+                        SendMessageA(hwnd, WM_CLOSE, 0, 0);
+                        break;
+                    default: break;
+                }
+            }
+            return 0;
+        }
+
+        case WM_CLOSE:
+            SaveConfig();
+            UpdateWatcherTimer(gApp.hwnd);
+            EnableWindow(gApp.hwnd, TRUE);
+            SetForegroundWindow(gApp.hwnd);
+            DestroyWindow(hwnd);
+            gProfDlg = {};
+            if (gApp.cfg.watcherEnabled) {
+                AppendLog("Game Profiles saved (" + std::to_string(gApp.cfg.watchedGames.size()) + " watched .exe, watcher ON).");
+                PollGameWatcher();
+            } else {
+                AppendLog("Game Profiles saved (watcher OFF).");
+            }
+            return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+void OpenGameProfilesDialog(HWND parent) {
+    static bool registered = false;
+    const char* cls = "TMFFBZeroProfilesDlg";
+    if (!registered) {
+        WNDCLASSEXA wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = ProfilesWndProc;
+        wc.hInstance = GetModuleHandleA(nullptr);
+        wc.hIcon = LoadIconA(wc.hInstance, MAKEINTRESOURCEA(kAppIconId));
+        wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
+        wc.lpszClassName = cls;
+        if (RegisterClassExA(&wc)) registered = true;
+    }
+
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    RECT rc{0, 0, S(480), S(352)};
+    AdjustWindowRectEx(&rc, style, FALSE, 0);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+
+    RECT pr{};
+    GetWindowRect(parent, &pr);
+    int x = pr.left + ((pr.right - pr.left) - w) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+
+    EnableWindow(parent, FALSE);
+    HWND dlg = CreateWindowExA(
+        WS_EX_DLGMODALFRAME, cls, "Game Profiles \x97 Process Watcher",
+        style, x, y, w, h, parent, nullptr, GetModuleHandleA(nullptr), nullptr);
+    if (!dlg) {
+        EnableWindow(parent, TRUE);
+        return;
+    }
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+}
+
+// -----------------------------------------------------------------------------
+// Main Window Child Controls & WndProc
+// -----------------------------------------------------------------------------
 
 void CreateChildControls(HWND hwnd) {
     RECT client{};
@@ -1492,18 +2154,18 @@ void CreateChildControls(HWND hwnd) {
     int W = client.right - client.left;
     int H = client.bottom - client.top;
 
-    int pad = S(18);
+    int pad = S(16);
     int cardW = W - pad * 2;
     int innerX = pad + S(14);
     int innerW = cardW - S(28);
-
-    // Device dropdown + Rescan button
-    int rescanW = S(96);
     int gap = S(10);
+
+    // Card 1: Device Dropdown + Rescan
+    int rescanW = S(96);
     gApp.comboDevice = CreateWindowExA(
         0, "COMBOBOX", "",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL,
-        innerX, S(132), innerW - rescanW - gap, S(220),
+        innerX, S(122), innerW - rescanW - gap, S(220),
         hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_COMBO_DEVICE)),
         GetModuleHandleA(nullptr), nullptr);
     SendMessageA(gApp.comboDevice, WM_SETFONT, reinterpret_cast<WPARAM>(gApp.fontUi), TRUE);
@@ -1512,18 +2174,18 @@ void CreateChildControls(HWND hwnd) {
 
     gApp.btnRescan = CreateOwnerBtn(
         hwnd, "RESCAN", IDC_BTN_RESCAN,
-        innerX + innerW - rescanW, S(132), rescanW, S(30));
+        innerX + innerW - rescanW, S(122), rescanW, S(30));
 
-    // Action buttons inside Force Feedback Controls card
-    int btnY1 = S(240);
-    int btnH1 = S(38);
+    // Card 2: Force Feedback Controls
+    int btnY1 = S(218);
+    int btnH1 = S(36);
     gApp.btnRawHid = CreateOwnerBtn(
         hwnd, "KILL FFB \x97 RAW HID (0%)   \x95   ALL GAMES, NO LOCK", IDC_BTN_RAWHID,
         innerX, btnY1, innerW, btnH1);
 
     int halfW = (innerW - gap) / 2;
-    int btnY2 = btnY1 + btnH1 + S(10);
-    int btnH2 = S(34);
+    int btnY2 = btnY1 + btnH1 + S(8);
+    int btnH2 = S(32);
     gApp.btnDiOnce = CreateOwnerBtn(
         hwnd, "KILL FFB \x97 DIRECTINPUT ONE-SHOT", IDC_BTN_DI_ONCE,
         innerX, btnY2, halfW, btnH2);
@@ -1531,7 +2193,7 @@ void CreateChildControls(HWND hwnd) {
         hwnd, "HOLD FFB OFF (BACKGROUND)", IDC_BTN_DI_HOLD,
         innerX + halfW + gap, btnY2, innerW - halfW - gap, btnH2);
 
-    int btnY3 = btnY2 + btnH2 + S(10);
+    int btnY3 = btnY2 + btnH2 + S(8);
     int thirdW = (innerW - gap * 2) / 3;
     gApp.btnRestore = CreateOwnerBtn(
         hwnd, "RESTORE NORMAL FFB", IDC_BTN_RESTORE,
@@ -1543,10 +2205,53 @@ void CreateChildControls(HWND hwnd) {
         hwnd, "REPORT ISSUE", IDC_BTN_REPORT,
         innerX + (thirdW + gap) * 2, btnY3, innerW - (thirdW + gap) * 2, btnH2);
 
-    // Telemetry Log header Clear button + Edit box
-    int footerH = S(34);
-    int logCardY = S(382);
-    int logCardH = H - footerH - logCardY - S(12);
+    // Card 3: Custom Strength Sliders + Apply Custom
+    int sliderX = pad + S(104);
+    int applyW = S(132);
+    int valW = S(46);
+    int sliderW = cardW - S(104) - valW - applyW - S(30);
+
+    gApp.sliderGain = CreateWindowExA(
+        0, TRACKBAR_CLASSA, "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
+        sliderX, S(380), sliderW, S(24),
+        hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SLIDER_GAIN)),
+        GetModuleHandleA(nullptr), nullptr);
+    SendMessageA(gApp.sliderGain, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+    SendMessageA(gApp.sliderGain, TBM_SETPOS, TRUE, gApp.cfg.customGain);
+
+    gApp.sliderAutocenter = CreateWindowExA(
+        0, TRACKBAR_CLASSA, "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
+        sliderX, S(408), sliderW, S(24),
+        hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SLIDER_AUTOCENTER)),
+        GetModuleHandleA(nullptr), nullptr);
+    SendMessageA(gApp.sliderAutocenter, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+    SendMessageA(gApp.sliderAutocenter, TBM_SETPOS, TRUE, gApp.cfg.customAutocenter);
+
+    gApp.btnApplyCustom = CreateOwnerBtn(
+        hwnd, "APPLY CUSTOM", IDC_BTN_APPLY_CUSTOM,
+        pad + cardW - S(14) - applyW, S(382), applyW, S(48));
+
+    // Card 4: Automation, Tray & Game Profiles
+    int profW = S(146);
+    int chkAreaW = innerW - profW - S(12);
+    int c1W = S(136);
+    int c2W = S(156);
+    int c3W = chkAreaW - c1W - c2W;
+    int chkY = S(480);
+    gApp.chkTray = CreateOwnerBtn(hwnd, "Minimize to tray", IDC_CHK_TRAY, innerX, chkY, c1W, S(24));
+    gApp.chkHotkey = CreateOwnerBtn(hwnd, "Hotkey (Ctrl+Alt+F)", IDC_CHK_HOTKEY, innerX + c1W, chkY, c2W, S(24));
+    gApp.chkAutoApply = CreateOwnerBtn(hwnd, "Auto-apply on start/plug", IDC_CHK_AUTO_APPLY, innerX + c1W + c2W, chkY, c3W, S(24));
+    gApp.btnProfiles = CreateOwnerBtn(
+        hwnd, "GAME PROFILES...", IDC_BTN_PROFILES,
+        innerX + innerW - profW, S(477), profW, S(28));
+    UpdateProfilesButtonLabel();
+
+    // Card 5: Telemetry Log
+    int footerH = S(32);
+    int logCardY = S(524);
+    int logCardH = H - footerH - logCardY - S(10);
 
     gApp.btnClear = CreateOwnerBtn(
         hwnd, "CLEAR", IDC_BTN_CLEAR,
@@ -1555,12 +2260,30 @@ void CreateChildControls(HWND hwnd) {
     gApp.editLog = CreateWindowExA(
         0, "EDIT", "",
         WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-        innerX, logCardY + S(34), innerW, logCardH - S(46),
+        innerX, logCardY + S(32), innerW, logCardH - S(42),
         hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_LOG)),
         GetModuleHandleA(nullptr), nullptr);
     SendMessageA(gApp.editLog, WM_SETFONT, reinterpret_cast<WPARAM>(gApp.fontMono), TRUE);
 
     CreateTooltips(hwnd);
+}
+
+void ShowTrayContextMenu(HWND hwnd) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    bool visible = IsWindowVisible(hwnd) != FALSE;
+    AppendMenuA(menu, MF_STRING, IDM_TRAY_SHOW, visible ? "Hide Window" : "Show TM FFB ZERO");
+    AppendMenuA(menu, MF_STRING, IDM_TRAY_TOGGLE,
+                (gApp.ffbCurrentlyKilled || gApp.heldDev) ? "Restore Normal FFB (100%)" : "Kill FFB (0%)");
+    AppendMenuA(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuA(menu, MF_STRING, IDM_TRAY_EXIT, "Exit");
+
+    POINT pt{};
+    GetCursorPos(&pt);
+    SetForegroundWindow(hwnd);
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, nullptr);
+    PostMessageA(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
 }
 
 LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1572,20 +2295,35 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             CreateFontsAndBrushes();
             CreateChildControls(hwnd);
 
+            GUID hidGuid{};
+            HidD_GetHidGuid(&hidGuid);
+            DEV_BROADCAST_DEVICEINTERFACE_A filter{};
+            filter.dbcc_size = sizeof(filter);
+            filter.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+            filter.dbcc_classguid = hidGuid;
+            gApp.hDevNotify = RegisterDeviceNotificationA(hwnd, &filter, DEVICE_NOTIFY_WINDOW_HANDLE);
+
             HRESULT hr = DirectInput8Create(
                 GetModuleHandleA(nullptr), DIRECTINPUT_VERSION, IID_IDirectInput8A,
                 reinterpret_cast<void**>(&gApp.di), nullptr);
             if (FAILED(hr) || !gApp.di) {
                 AppendLog("ERROR: DirectInput8Create failed: " + FormatHr(hr));
             } else {
-                AppendLog("TM FFB ZERO v1.0.3 ready (Unofficial community tool \x97 not affiliated with Thrustmaster).");
+                AppendLog(std::string("TM FFB ZERO ") + kAppVersion + " ready (Unofficial community tool \x97 not affiliated with Thrustmaster).");
                 RefreshDeviceList(true);
+            }
+
+            if (gApp.cfg.hotkeyEnabled) ApplyHotkeySetting(hwnd, true);
+            UpdateWatcherTimer(hwnd);
+            if (gApp.cfg.autoApplyOnConnect && !gApp.devices.empty()) {
+                bool useCustom = (gApp.cfg.customGain > 0 || gApp.cfg.customAutocenter > 0);
+                ActionSmartKillOrCustom(useCustom, "AUTO-APPLY ON STARTUP", false);
             }
             return 0;
         }
 
         case WM_ERASEBKGND:
-            return 1; // Handled in double-buffered WM_PAINT
+            return 1;
 
         case WM_PAINT: {
             PAINTSTRUCT ps{};
@@ -1597,14 +2335,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_DRAWITEM: {
             auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
-            if (dis->CtlType == ODT_BUTTON) {
-                DrawOwnerButton(dis);
-                return TRUE;
-            }
-            if (dis->CtlType == ODT_COMBOBOX) {
-                DrawOwnerComboItem(dis);
-                return TRUE;
-            }
+            if (dis->CtlType == ODT_BUTTON) { DrawOwnerButton(dis); return TRUE; }
+            if (dis->CtlType == ODT_COMBOBOX) { DrawOwnerComboItem(dis); return TRUE; }
             break;
         }
 
@@ -1617,6 +2349,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SetBkColor(hdc, kColLogBg);
                 return reinterpret_cast<LRESULT>(gApp.brushLogBg);
             }
+            if (ctrl == gApp.sliderGain || ctrl == gApp.sliderAutocenter) {
+                SetBkColor(hdc, kColCard);
+                return reinterpret_cast<LRESULT>(gApp.brushCard);
+            }
             break;
         }
 
@@ -1626,6 +2362,68 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetBkColor(hdc, kColLogBg);
             return reinterpret_cast<LRESULT>(gApp.brushComboBg);
         }
+
+        case WM_HSCROLL: {
+            HWND ctrl = reinterpret_cast<HWND>(lp);
+            if (ctrl == gApp.sliderGain) {
+                gApp.cfg.customGain = static_cast<int>(SendMessageA(gApp.sliderGain, TBM_GETPOS, 0, 0));
+                RECT inv{S(480), S(376), S(590), S(408)};
+                InvalidateRect(hwnd, &inv, FALSE);
+                return 0;
+            }
+            if (ctrl == gApp.sliderAutocenter) {
+                gApp.cfg.customAutocenter = static_cast<int>(SendMessageA(gApp.sliderAutocenter, TBM_GETPOS, 0, 0));
+                RECT inv{S(480), S(404), S(590), S(436)};
+                InvalidateRect(hwnd, &inv, FALSE);
+                return 0;
+            }
+            break;
+        }
+
+        case WM_SIZE:
+            if (wp == SIZE_MINIMIZED && gApp.cfg.minimizeToTray) {
+                HideToTray(hwnd);
+                return 0;
+            }
+            break;
+
+        case WM_TRAYICON:
+            if (lp == WM_LBUTTONDBLCLK) {
+                ShowFromTray(hwnd);
+            } else if (lp == WM_RBUTTONUP) {
+                ShowTrayContextMenu(hwnd);
+            }
+            return 0;
+
+        case WM_HOTKEY:
+            if (wp == kHotkeyToggleId) {
+                ActionToggleFfbShortcut("HOTKEY Ctrl+Alt+F");
+                return 0;
+            }
+            break;
+
+        case WM_DEVICECHANGE:
+            if (wp == DBT_DEVICEARRIVAL || wp == DBT_DEVICEREMOVECOMPLETE || wp == DBT_DEVNODES_CHANGED) {
+                SetTimer(hwnd, IDT_DEVICE_DEBOUNCE, 600, nullptr);
+            }
+            return TRUE;
+
+        case WM_TIMER:
+            if (wp == IDT_GAME_WATCHER) {
+                PollGameWatcher();
+                return 0;
+            }
+            if (wp == IDT_DEVICE_DEBOUNCE) {
+                KillTimer(hwnd, IDT_DEVICE_DEBOUNCE);
+                size_t prevCount = gApp.devices.size();
+                RefreshDeviceList(true);
+                if (gApp.cfg.autoApplyOnConnect && gApp.devices.size() > prevCount && !gApp.devices.empty()) {
+                    bool useCustom = (gApp.cfg.customGain > 0 || gApp.cfg.customAutocenter > 0);
+                    ActionSmartKillOrCustom(useCustom, "AUTO-APPLY ON PLUG-IN", false);
+                }
+                return 0;
+            }
+            break;
 
         case WM_COMMAND: {
             int id = LOWORD(wp);
@@ -1638,16 +2436,57 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 return 0;
             }
+            if (id == IDM_TRAY_SHOW) {
+                if (IsWindowVisible(hwnd)) HideToTray(hwnd);
+                else ShowFromTray(hwnd);
+                return 0;
+            }
+            if (id == IDM_TRAY_TOGGLE) {
+                ActionToggleFfbShortcut("TRAY MENU");
+                return 0;
+            }
+            if (id == IDM_TRAY_EXIT) {
+                SendMessageA(hwnd, WM_CLOSE, 0, 0);
+                return 0;
+            }
             if (code == BN_CLICKED) {
                 switch (id) {
                     case IDC_BTN_RESCAN:  RefreshDeviceList(true); break;
-                    case IDC_BTN_RAWHID:  ActionRawHidKill(); break;
+                    case IDC_BTN_RAWHID:  ActionRawHidApply(0, 0, "KILL FFB: RAW HID 0%"); break;
                     case IDC_BTN_DI_ONCE: ActionDirectInputOneShot(); break;
                     case IDC_BTN_DI_HOLD: ActionToggleHoldLock(); break;
                     case IDC_BTN_RESTORE: ActionRestoreNormalFfb(); break;
                     case IDC_BTN_DIAG:    ActionCopyDiagnostics(); break;
                     case IDC_BTN_REPORT:  ActionReportIssue(); break;
-                    case IDC_BTN_CLEAR:   SetWindowTextA(gApp.editLog, ""); break;
+                    case IDC_BTN_APPLY_CUSTOM:
+                        SaveConfig();
+                        ActionRawHidApply(gApp.cfg.customGain, gApp.cfg.customAutocenter, "APPLY CUSTOM RAW HID");
+                        break;
+                    case IDC_CHK_TRAY:
+                        gApp.cfg.minimizeToTray = !gApp.cfg.minimizeToTray;
+                        InvalidateRect(gApp.chkTray, nullptr, FALSE);
+                        SaveConfig();
+                        break;
+                    case IDC_CHK_HOTKEY:
+                        gApp.cfg.hotkeyEnabled = !gApp.cfg.hotkeyEnabled;
+                        InvalidateRect(gApp.chkHotkey, nullptr, FALSE);
+                        ApplyHotkeySetting(hwnd, true);
+                        SaveConfig();
+                        break;
+                    case IDC_CHK_AUTO_APPLY:
+                        gApp.cfg.autoApplyOnConnect = !gApp.cfg.autoApplyOnConnect;
+                        InvalidateRect(gApp.chkAutoApply, nullptr, FALSE);
+                        SaveConfig();
+                        AppendLog(gApp.cfg.autoApplyOnConnect
+                                  ? "Auto-apply on start / wheel plug-in ENABLED."
+                                  : "Auto-apply on start / wheel plug-in DISABLED.");
+                        break;
+                    case IDC_BTN_PROFILES:
+                        OpenGameProfilesDialog(hwnd);
+                        break;
+                    case IDC_BTN_CLEAR:
+                        SetWindowTextA(gApp.editLog, "");
+                        break;
                     default: break;
                 }
                 return 0;
@@ -1656,21 +2495,159 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_CLOSE:
+            SaveConfig();
             ReleaseHeldLock(true);
             DestroyWindow(hwnd);
             return 0;
 
         case WM_DESTROY:
-            ReleaseHeldLock(true);
-            if (gApp.di) {
-                gApp.di->Release();
-                gApp.di = nullptr;
+            KillTimer(hwnd, IDT_GAME_WATCHER);
+            KillTimer(hwnd, IDT_DEVICE_DEBOUNCE);
+            if (gApp.hotkeyRegistered) {
+                UnregisterHotKey(hwnd, kHotkeyToggleId);
+                gApp.hotkeyRegistered = false;
             }
+            if (gApp.hDevNotify) {
+                UnregisterDeviceNotification(gApp.hDevNotify);
+                gApp.hDevNotify = nullptr;
+            }
+            RemoveTrayIcon(hwnd);
+            ReleaseHeldLock(true);
+            if (gApp.di) { gApp.di->Release(); gApp.di = nullptr; }
             DestroyFontsAndBrushes();
             PostQuitMessage(0);
             return 0;
     }
     return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+// -----------------------------------------------------------------------------
+// CLI Parsing & Headless Execution
+// -----------------------------------------------------------------------------
+
+struct CliOptions {
+    bool headless = false;
+    bool killHid = false;
+    bool killDi = false;
+    bool restore = false;
+    bool hasGain = false;
+    bool hasAutocenter = false;
+    int gain = 0;
+    int autocenter = 0;
+    bool silent = false;
+    bool minimized = false;
+    bool showHelp = false;
+};
+
+std::vector<std::string> SplitCommandLine() {
+    std::vector<std::string> args;
+    int argc = 0;
+    LPWSTR* argvW = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argvW) return args;
+    for (int i = 1; i < argc; ++i) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, argvW[i], -1, nullptr, 0, nullptr, nullptr);
+        if (n > 1) {
+            std::string s(static_cast<size_t>(n - 1), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, argvW[i], -1, &s[0], n, nullptr, nullptr);
+            args.push_back(s);
+        }
+    }
+    LocalFree(argvW);
+    return args;
+}
+
+CliOptions ParseCli(const std::vector<std::string>& args) {
+    CliOptions opt{};
+    for (size_t i = 0; i < args.size(); ++i) {
+        std::string a = ToLowerAscii(args[i]);
+        if (a == "--kill-hid") { opt.killHid = true; opt.headless = true; }
+        else if (a == "--kill-di") { opt.killDi = true; opt.headless = true; }
+        else if (a == "--restore") { opt.restore = true; opt.headless = true; }
+        else if (a == "--silent") { opt.silent = true; }
+        else if (a == "--minimized") { opt.minimized = true; }
+        else if (a == "--help" || a == "-h" || a == "/?") { opt.showHelp = true; opt.headless = true; }
+        else if (a == "--gain" && i + 1 < args.size()) {
+            opt.hasGain = true;
+            opt.gain = std::clamp(std::atoi(args[++i].c_str()), 0, 100);
+            opt.headless = true;
+        } else if (a == "--autocenter" && i + 1 < args.size()) {
+            opt.hasAutocenter = true;
+            opt.autocenter = std::clamp(std::atoi(args[++i].c_str()), 0, 100);
+            opt.headless = true;
+        }
+    }
+    return opt;
+}
+
+void EmitCliOutput(const std::string& text, bool silent, bool isHelp) {
+    if (silent) return;
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+        HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (hOut && hOut != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            std::string out = "\r\n" + text + "\r\n";
+            WriteFile(hOut, out.data(), static_cast<DWORD>(out.size()), &written, nullptr);
+        }
+        FreeConsole();
+    } else if (isHelp) {
+        MessageBoxA(nullptr, text.c_str(), "TM FFB ZERO \x97 Command-Line Usage", MB_OK | MB_ICONINFORMATION);
+    }
+}
+
+int RunHeadlessCli(const CliOptions& opt) {
+    if (opt.showHelp) {
+        const std::string usage =
+            std::string("TM FFB ZERO ") + kAppVersion + " (Unofficial Thrustmaster FFB Killswitch)\n"
+            "Not affiliated with Thrustmaster / Guillemot Corporation.\n\n"
+            "Usage:\n"
+            "  TM-FFB-Zero.exe [options]\n\n"
+            "Options:\n"
+            "  --kill-hid            Send Raw HID 0% gain & 0% autocenter and exit\n"
+            "  --gain <0-100>        Send custom Raw HID global gain (0-100%) and exit\n"
+            "  --autocenter <0-100>  Send custom Raw HID autocenter (0-100%) and exit\n"
+            "  --kill-di             Run DirectInput One-Shot FFB Off and exit\n"
+            "  --restore             Restore normal FFB (Raw HID + DirectInput) and exit\n"
+            "  --silent              Suppress console/dialog output (exit 0=ok, 1=fail)\n"
+            "  --minimized           Launch GUI minimized to the system tray\n"
+            "  --help                Show this usage summary\n";
+        EmitCliOutput(usage, opt.silent, true);
+        return 0;
+    }
+
+    std::ostringstream log;
+    bool ok = false;
+
+    if (opt.restore) {
+        bool okHid = SendRawHidLevels(0, 100, 0, false, log);
+        bool okDi = false;
+        IDirectInput8A* di = nullptr;
+        if (SUCCEEDED(DirectInput8Create(GetModuleHandleA(nullptr), DIRECTINPUT_VERSION,
+                                         IID_IDirectInput8A, reinterpret_cast<void**>(&di), nullptr)) && di) {
+            auto devs = EnumerateThrustmasterWheels(di);
+            for (const auto& d : devs) {
+                if (DirectInputOneShot(di, GetDesktopWindow(), d, true, log)) okDi = true;
+            }
+            di->Release();
+        }
+        ok = okHid || okDi;
+    } else if (opt.killHid || opt.hasGain || opt.hasAutocenter) {
+        int g = opt.hasGain ? opt.gain : 0;
+        int ac = opt.hasAutocenter ? opt.autocenter : 0;
+        ok = SendRawHidLevels(0, g, ac, true, log);
+    } else if (opt.killDi) {
+        IDirectInput8A* di = nullptr;
+        if (SUCCEEDED(DirectInput8Create(GetModuleHandleA(nullptr), DIRECTINPUT_VERSION,
+                                         IID_IDirectInput8A, reinterpret_cast<void**>(&di), nullptr)) && di) {
+            auto devs = EnumerateThrustmasterWheels(di);
+            for (const auto& d : devs) {
+                if (DirectInputOneShot(di, GetDesktopWindow(), d, false, log)) ok = true;
+            }
+            di->Release();
+        }
+    }
+
+    EmitCliOutput(log.str(), opt.silent, false);
+    return ok ? 0 : 1;
 }
 
 } // namespace
@@ -1679,9 +2656,18 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
     HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     gApp.comInitialized = SUCCEEDED(hrCom);
 
+    CliOptions cli = ParseCli(SplitCommandLine());
+    if (cli.headless) {
+        int code = RunHeadlessCli(cli);
+        if (gApp.comInitialized) CoUninitialize();
+        return code;
+    }
+
+    LoadConfig();
+
     INITCOMMONCONTROLSEX icc{};
     icc.dwSize = sizeof(icc);
-    icc.dwICC = ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES;
+    icc.dwICC = ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES | ICC_BAR_CLASSES;
     InitCommonControlsEx(&icc);
 
     const char* kClassName = "TMFFBZeroMainWindow";
@@ -1700,13 +2686,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
         return 1;
     }
 
-    // Query primary monitor DPI before sizing window
     HDC hdc0 = GetDC(nullptr);
     gApp.dpi = hdc0 ? GetDeviceCaps(hdc0, LOGPIXELSX) : 96;
     if (hdc0) ReleaseDC(nullptr, hdc0);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    RECT rc{0, 0, S(700), S(590)};
+    RECT rc{0, 0, S(720), S(696)};
     AdjustWindowRectEx(&rc, style, FALSE, 0);
     int winW = rc.right - rc.left;
     int winH = rc.bottom - rc.top;
@@ -1724,8 +2709,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
         return 1;
     }
 
-    ShowWindow(hwnd, nCmdShow);
-    UpdateWindow(hwnd);
+    if (cli.minimized) {
+        HideToTray(hwnd);
+    } else {
+        ShowWindow(hwnd, nCmdShow);
+        UpdateWindow(hwnd);
+    }
 
     MSG msg{};
     while (GetMessageA(&msg, nullptr, 0, 0) > 0) {
@@ -1735,8 +2724,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
         }
     }
 
-    if (gApp.comInitialized) {
-        CoUninitialize();
-    }
+    if (gApp.comInitialized) CoUninitialize();
     return static_cast<int>(msg.wParam);
 }
