@@ -16,6 +16,7 @@
 #include <hidpi.h>
 #include <setupapi.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <tlhelp32.h>
 
 #include <algorithm>
@@ -30,11 +31,14 @@
 #include <string>
 #include <vector>
 
+#include "game_scanner.h"
+
 namespace {
 
 constexpr uint16_t kVidThrustmaster = 0x044F;
 constexpr int kAppIconId = 101;
-constexpr const char* kAppVersion = "v2.0.0";
+constexpr const char* kAppVersion = "v2.1.0";
+using tmscanner::GamePreset;
 
 constexpr UINT WM_TRAYICON = WM_APP + 1;
 constexpr UINT kTrayIconId = 1;
@@ -71,17 +75,23 @@ enum TrayMenuId : UINT {
     IDM_TRAY_EXIT   = 2003,
 };
 
-// Game Profiles Dialog Control IDs
+// Game Profiles & Presets Dialog Control IDs
 enum ProfileCtrlId : int {
-    IDC_PROF_ENABLE      = 3001,
-    IDC_PROF_USE_CUSTOM  = 3002,
-    IDC_PROF_AUTORESTORE = 3003,
-    IDC_PROF_LIST        = 3004,
-    IDC_PROF_EDIT        = 3005,
-    IDC_PROF_ADD         = 3006,
-    IDC_PROF_BROWSE      = 3007,
-    IDC_PROF_REMOVE      = 3008,
-    IDC_PROF_SAVE        = 3009,
+    IDC_PROF_ENABLE       = 3001,
+    IDC_PROF_AUTORESTORE  = 3002,
+    IDC_PROF_SCAN_STEAM   = 3003,
+    IDC_PROF_SCAN_FOLDER  = 3004,
+    IDC_PROF_LIST         = 3005,
+    IDC_PROF_NAME         = 3006,
+    IDC_PROF_EXE          = 3007,
+    IDC_PROF_BROWSE       = 3008,
+    IDC_PROF_SLIDER_GAIN  = 3009,
+    IDC_PROF_SLIDER_AC    = 3010,
+    IDC_PROF_MODE         = 3011,
+    IDC_PROF_SAVE_PRESET  = 3012,
+    IDC_PROF_TEST         = 3013,
+    IDC_PROF_REMOVE       = 3014,
+    IDC_PROF_CLOSE        = 3015,
 };
 
 // Motorsport / Racing Color Palette
@@ -182,9 +192,8 @@ struct AppConfig {
     bool hotkeyEnabled = false;
     bool autoApplyOnConnect = false;
     bool watcherEnabled = false;
-    bool watcherUseCustom = false;
     bool watcherAutoRestore = true;
-    std::vector<std::string> watchedGames;
+    std::vector<GamePreset> presets;
 };
 
 struct AppState {
@@ -215,6 +224,7 @@ struct AppState {
     bool ffbCurrentlyKilled = false;
     bool watchedGameRunning = false;
     std::string activeGameName;
+    std::string activePillText;
     HDEVNOTIFY hDevNotify = nullptr;
 
     IDirectInput8A* di = nullptr;
@@ -378,7 +388,7 @@ void UpdateProfilesButtonLabel() {
     if (!gApp.btnProfiles) return;
     std::ostringstream oss;
     if (gApp.cfg.watcherEnabled) {
-        oss << "GAME PROFILES (" << gApp.cfg.watchedGames.size() << " ON)";
+        oss << "GAME PROFILES (" << gApp.cfg.presets.size() << " ON)";
     } else {
         oss << "GAME PROFILES...";
     }
@@ -467,18 +477,42 @@ void LoadConfig() {
     gApp.cfg.hotkeyEnabled = GetPrivateProfileIntA("Settings", "HotkeyEnabled", 0, f) != 0;
     gApp.cfg.autoApplyOnConnect = GetPrivateProfileIntA("Settings", "AutoApplyOnConnect", 0, f) != 0;
     gApp.cfg.watcherEnabled = GetPrivateProfileIntA("Watcher", "Enabled", 0, f) != 0;
-    gApp.cfg.watcherUseCustom = GetPrivateProfileIntA("Watcher", "UseCustom", 0, f) != 0;
     gApp.cfg.watcherAutoRestore = GetPrivateProfileIntA("Watcher", "AutoRestore", 1, f) != 0;
 
-    gApp.cfg.watchedGames.clear();
-    char buf[4096]{};
-    DWORD got = GetPrivateProfileStringA("Watcher", "Games", "", buf, sizeof(buf), f);
-    if (got > 0) {
-        std::istringstream iss(buf);
-        std::string item;
-        while (std::getline(iss, item, ';')) {
-            item = TrimAscii(item);
-            if (!item.empty()) gApp.cfg.watchedGames.push_back(item);
+    gApp.cfg.presets.clear();
+    int presetCount = static_cast<int>(GetPrivateProfileIntA("Presets", "Count", 0, f));
+    for (int i = 0; i < presetCount && i < 256; ++i) {
+        std::string sec = "Preset." + std::to_string(i);
+        char nameBuf[256]{}, exeBuf[256]{};
+        GetPrivateProfileStringA(sec.c_str(), "Name", "", nameBuf, sizeof(nameBuf), f);
+        GetPrivateProfileStringA(sec.c_str(), "Exe", "", exeBuf, sizeof(exeBuf), f);
+        std::string exe = TrimAscii(exeBuf);
+        if (exe.empty()) continue;
+        GamePreset gp{};
+        gp.exe = exe;
+        gp.name = TrimAscii(nameBuf);
+        if (gp.name.empty()) gp.name = exe;
+        gp.gainPct = std::clamp(static_cast<int>(GetPrivateProfileIntA(sec.c_str(), "Gain", 0, f)), 0, 100);
+        gp.autocenterPct = std::clamp(static_cast<int>(GetPrivateProfileIntA(sec.c_str(), "Autocenter", 0, f)), 0, 100);
+        gp.mode = std::clamp(static_cast<int>(GetPrivateProfileIntA(sec.c_str(), "Mode", 0, f)), 0, 1);
+        gApp.cfg.presets.push_back(gp);
+    }
+    // Backward compatibility with v2.0.0 [Watcher] Games=a.exe;b.exe
+    if (gApp.cfg.presets.empty()) {
+        char buf[4096]{};
+        DWORD got = GetPrivateProfileStringA("Watcher", "Games", "", buf, sizeof(buf), f);
+        if (got > 0) {
+            std::istringstream iss(buf);
+            std::string item;
+            while (std::getline(iss, item, ';')) {
+                item = TrimAscii(item);
+                if (!item.empty()) {
+                    GamePreset gp{};
+                    gp.name = item;
+                    gp.exe = item;
+                    gApp.cfg.presets.push_back(gp);
+                }
+            }
         }
     }
 }
@@ -497,15 +531,17 @@ void SaveConfig() {
     writeInt("Settings", "HotkeyEnabled", gApp.cfg.hotkeyEnabled ? 1 : 0);
     writeInt("Settings", "AutoApplyOnConnect", gApp.cfg.autoApplyOnConnect ? 1 : 0);
     writeInt("Watcher", "Enabled", gApp.cfg.watcherEnabled ? 1 : 0);
-    writeInt("Watcher", "UseCustom", gApp.cfg.watcherUseCustom ? 1 : 0);
     writeInt("Watcher", "AutoRestore", gApp.cfg.watcherAutoRestore ? 1 : 0);
-
-    std::string joined;
-    for (size_t i = 0; i < gApp.cfg.watchedGames.size(); ++i) {
-        if (i > 0) joined.push_back(';');
-        joined += gApp.cfg.watchedGames[i];
+    writeInt("Presets", "Count", static_cast<int>(gApp.cfg.presets.size()));
+    for (size_t i = 0; i < gApp.cfg.presets.size(); ++i) {
+        const auto& gp = gApp.cfg.presets[i];
+        std::string sec = "Preset." + std::to_string(i);
+        WritePrivateProfileStringA(sec.c_str(), "Name", gp.name.c_str(), f);
+        WritePrivateProfileStringA(sec.c_str(), "Exe", gp.exe.c_str(), f);
+        writeInt(sec.c_str(), "Gain", gp.gainPct);
+        writeInt(sec.c_str(), "Autocenter", gp.autocenterPct);
+        writeInt(sec.c_str(), "Mode", gp.mode);
     }
-    WritePrivateProfileStringA("Watcher", "Games", joined.c_str(), f);
 }
 
 // -----------------------------------------------------------------------------
@@ -1275,46 +1311,62 @@ void ApplyHotkeySetting(HWND hwnd, bool logChange) {
 // Per-Game Process Watcher (2s polling via CreateToolhelp32Snapshot)
 // -----------------------------------------------------------------------------
 
-std::string FindRunningWatchedGame() {
-    if (gApp.cfg.watchedGames.empty()) return {};
+void ApplyGamePreset(const GamePreset& gp, const char* triggerPrefix, bool fromWatcher) {
+    std::string hdr = std::string(triggerPrefix) + ": " + gp.name + " (" + gp.exe + ")";
+    gApp.activePillText = "GAME: " + gp.name + " (" + std::to_string(gp.gainPct) + "%)";
+    if (gp.mode == 1) {
+        ActionDirectInputOneShot(fromWatcher);
+    } else {
+        const DeviceInfo* sel = CurrentDevice();
+        const auto* spec = sel ? LookupKnownPid(sel->pid) : nullptr;
+        if (!sel || (spec && spec->rawHid0x60Supported)) {
+            if (ActionRawHidApply(gp.gainPct, gp.autocenterPct, hdr.c_str(), fromWatcher)) return;
+        }
+        if (sel) ActionDirectInputOneShot(fromWatcher);
+    }
+}
+
+int FindRunningWatchedPresetIndex() {
+    if (gApp.cfg.presets.empty()) return -1;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return {};
+    if (snap == INVALID_HANDLE_VALUE) return -1;
 
     std::vector<std::string> targets;
-    targets.reserve(gApp.cfg.watchedGames.size());
-    for (const auto& g : gApp.cfg.watchedGames) targets.push_back(ToLowerAscii(g));
+    targets.reserve(gApp.cfg.presets.size());
+    for (const auto& gp : gApp.cfg.presets) targets.push_back(ToLowerAscii(gp.exe));
 
     PROCESSENTRY32 pe{};
     pe.dwSize = sizeof(pe);
-    std::string found;
+    int foundIdx = -1;
     if (Process32First(snap, &pe)) {
         do {
             std::string exe = ToLowerAscii(pe.szExeFile);
             for (size_t i = 0; i < targets.size(); ++i) {
                 if (exe == targets[i]) {
-                    found = gApp.cfg.watchedGames[i];
+                    foundIdx = static_cast<int>(i);
                     break;
                 }
             }
-            if (!found.empty()) break;
+            if (foundIdx >= 0) break;
         } while (Process32Next(snap, &pe));
     }
     CloseHandle(snap);
-    return found;
+    return foundIdx;
 }
 
 void PollGameWatcher() {
-    if (!gApp.cfg.watcherEnabled || gApp.cfg.watchedGames.empty()) return;
-    std::string running = FindRunningWatchedGame();
-    if (!running.empty() && !gApp.watchedGameRunning) {
+    if (!gApp.cfg.watcherEnabled || gApp.cfg.presets.empty()) return;
+    int idx = FindRunningWatchedPresetIndex();
+    if (idx >= 0 && !gApp.watchedGameRunning) {
+        const auto& gp = gApp.cfg.presets[static_cast<size_t>(idx)];
         gApp.watchedGameRunning = true;
-        gApp.activeGameName = running;
-        std::string hdr = "GAME WATCHER TRIGGERED: " + running;
-        ActionSmartKillOrCustom(gApp.cfg.watcherUseCustom, hdr.c_str(), true);
-    } else if (running.empty() && gApp.watchedGameRunning) {
+        gApp.activeGameName = gp.name;
+        ApplyGamePreset(gp, "GAME WATCHER PRESET", true);
+    } else if (idx < 0 && gApp.watchedGameRunning) {
         std::string prev = gApp.activeGameName;
         gApp.watchedGameRunning = false;
         gApp.activeGameName.clear();
+        gApp.activePillText.clear();
         if (gApp.cfg.watcherAutoRestore) {
             std::string reason = "Game exited: " + prev;
             ActionRestoreNormalFfb(reason.c_str());
@@ -1329,11 +1381,12 @@ void PollGameWatcher() {
 
 void UpdateWatcherTimer(HWND hwnd) {
     KillTimer(hwnd, IDT_GAME_WATCHER);
-    if (gApp.cfg.watcherEnabled && !gApp.cfg.watchedGames.empty()) {
+    if (gApp.cfg.watcherEnabled && !gApp.cfg.presets.empty()) {
         SetTimer(hwnd, IDT_GAME_WATCHER, 2000, nullptr);
     } else {
         gApp.watchedGameRunning = false;
         gApp.activeGameName.clear();
+        gApp.activePillText.clear();
     }
     UpdateProfilesButtonLabel();
 }
@@ -1356,7 +1409,7 @@ void FillRoundedRect(HDC hdc, const RECT& rc, int radius, COLORREF fill, COLORRE
 
 bool IsCheckboxControl(int id) {
     return id == IDC_CHK_TRAY || id == IDC_CHK_HOTKEY || id == IDC_CHK_AUTO_APPLY ||
-           id == IDC_PROF_ENABLE || id == IDC_PROF_USE_CUSTOM || id == IDC_PROF_AUTORESTORE;
+           id == IDC_PROF_ENABLE || id == IDC_PROF_AUTORESTORE;
 }
 
 bool GetCheckboxState(int id) {
@@ -1365,7 +1418,6 @@ bool GetCheckboxState(int id) {
         case IDC_CHK_HOTKEY:       return gApp.cfg.hotkeyEnabled;
         case IDC_CHK_AUTO_APPLY:   return gApp.cfg.autoApplyOnConnect;
         case IDC_PROF_ENABLE:      return gApp.cfg.watcherEnabled;
-        case IDC_PROF_USE_CUSTOM:  return gApp.cfg.watcherUseCustom;
         case IDC_PROF_AUTORESTORE: return gApp.cfg.watcherAutoRestore;
         default: return false;
     }
@@ -1428,7 +1480,7 @@ void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
     bool hasLeftAccent = false;
     COLORREF accentCol = kColRed;
 
-    if (id == IDC_BTN_RAWHID || id == IDC_PROF_SAVE) {
+    if (id == IDC_BTN_RAWHID || id == IDC_PROF_SAVE_PRESET) {
         bg = pressed ? kColRedPress : (hovered ? kColRedHover : kColRed);
         border = pressed ? kColRedPress : RGB(255, 86, 78);
         font = (id == IDC_BTN_RAWHID) ? gApp.fontBtnPrimary : gApp.fontUiBold;
@@ -1436,7 +1488,7 @@ void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
         bg = pressed ? RGB(8, 38, 24) : (hovered ? kColGreenBgHover : kColGreenBg);
         border = kColGreen;
         textCol = kColGreen;
-    } else if (id == IDC_BTN_APPLY_CUSTOM) {
+    } else if (id == IDC_BTN_APPLY_CUSTOM || id == IDC_PROF_TEST || id == IDC_PROF_SCAN_FOLDER) {
         bg = pressed ? kColBtnPress : (hovered ? kColBtnHover : kColBtnBg);
         border = hovered ? kColCyan : kColBtnBorder;
         hasLeftAccent = true;
@@ -1458,13 +1510,13 @@ void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
     } else {
         bg = pressed ? kColBtnPress : (hovered ? kColBtnHover : kColBtnBg);
         border = hovered ? RGB(82, 96, 126) : kColBtnBorder;
-        if (id == IDC_BTN_DI_ONCE || id == IDC_BTN_DI_HOLD || id == IDC_BTN_REPORT) {
+        if (id == IDC_BTN_DI_ONCE || id == IDC_BTN_DI_HOLD || id == IDC_BTN_REPORT || id == IDC_PROF_SCAN_STEAM) {
             hasLeftAccent = true;
             accentCol = kColRed;
         }
     }
 
-    if (focused && id != IDC_BTN_RAWHID && id != IDC_PROF_SAVE) {
+    if (focused && id != IDC_BTN_RAWHID && id != IDC_PROF_SAVE_PRESET) {
         border = kColRed;
     }
 
@@ -1655,7 +1707,7 @@ void PaintMainWindow(HWND hwnd, HDC hdcScreen) {
                 pillFg = kColGreen;
                 break;
             case StatusState::GameWatchActive:
-                pillText = "GAME ACTIVE";
+                pillText = gApp.activePillText.empty() ? "GAME ACTIVE" : gApp.activePillText.c_str();
                 dotCol = kColGreen;
                 pillBorder = kColGreen;
                 pillBg = kColGreenBg;
@@ -1663,7 +1715,8 @@ void PaintMainWindow(HWND hwnd, HDC hdcScreen) {
                 break;
         }
 
-        RECT pillRc{W - S(156), S(24), W - S(18), S(54)};
+        int pillW = (gApp.status == StatusState::GameWatchActive && !gApp.activePillText.empty()) ? S(240) : S(138);
+        RECT pillRc{W - S(18) - pillW, S(24), W - S(18), S(54)};
         FillRoundedRect(hdc, pillRc, S(15), pillBg, pillBorder, S(1));
 
         int dotD = S(8);
@@ -1905,96 +1958,261 @@ void CreateTooltips(HWND hwnd) {
 }
 
 // -----------------------------------------------------------------------------
-// Game Profiles Modal Dialog (Dark Motorsport Theme)
+// Game Profiles & Driving Game Scanner Modal Dialog (Dark Motorsport Theme)
 // -----------------------------------------------------------------------------
 
 struct ProfilesDlgState {
     HWND hwnd = nullptr;
-    HWND list = nullptr;
-    HWND edit = nullptr;
+    HWND tooltip = nullptr;
     HWND chkEnable = nullptr;
-    HWND chkCustom = nullptr;
     HWND chkRestore = nullptr;
+    HWND btnScanSteam = nullptr;
+    HWND btnScanFolder = nullptr;
+    HWND list = nullptr;
+    HWND editName = nullptr;
+    HWND editExe = nullptr;
+    HWND btnBrowse = nullptr;
+    HWND sliderGain = nullptr;
+    HWND sliderAc = nullptr;
+    HWND comboMode = nullptr;
+    HWND btnSave = nullptr;
+    HWND btnTest = nullptr;
+    HWND btnRemove = nullptr;
+    HWND btnClose = nullptr;
+    int editGain = 0;
+    int editAc = 0;
+    int selectedIdx = -1;
+    std::string statusBanner = "Scan Steam or a game folder to auto-detect driving games, or add presets manually.";
 };
 
 ProfilesDlgState gProfDlg;
 
-void PopulateProfilesList() {
+void AddDialogTooltip(HWND tip, HWND tool, const char* text) {
+    if (!tip || !tool) return;
+    TOOLINFOA ti{};
+    ti.cbSize = sizeof(ti);
+    ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+    ti.hwnd = GetParent(tool);
+    ti.uId = reinterpret_cast<UINT_PTR>(tool);
+    ti.lpszText = const_cast<char*>(text);
+    SendMessageA(tip, TTM_ADDTOOLA, 0, reinterpret_cast<LPARAM>(&ti));
+}
+
+std::string FormatPresetRow(const GamePreset& gp) {
+    std::ostringstream oss;
+    oss << gp.name << "   \x97   " << gp.exe
+        << "   \x97   FFB " << gp.gainPct << "%  |  AC " << gp.autocenterPct << "%  |  "
+        << (gp.mode == 0 ? "Raw HID" : "DirectInput");
+    return oss.str();
+}
+
+void PopulateProfilesList(int selectIdx = -1) {
     if (!gProfDlg.list) return;
     SendMessageA(gProfDlg.list, LB_RESETCONTENT, 0, 0);
-    for (const auto& g : gApp.cfg.watchedGames) {
-        SendMessageA(gProfDlg.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(g.c_str()));
+    for (const auto& gp : gApp.cfg.presets) {
+        std::string row = FormatPresetRow(gp);
+        SendMessageA(gProfDlg.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(row.c_str()));
+    }
+    if (selectIdx >= 0 && selectIdx < static_cast<int>(gApp.cfg.presets.size())) {
+        SendMessageA(gProfDlg.list, LB_SETCURSEL, static_cast<WPARAM>(selectIdx), 0);
+        gProfDlg.selectedIdx = selectIdx;
+    } else {
+        gProfDlg.selectedIdx = -1;
     }
 }
 
-void AddGameToProfiles(const std::string& rawName) {
-    std::string name = TrimAscii(rawName);
-    size_t slash = name.find_last_of("\\/");
-    if (slash != std::string::npos) name = name.substr(slash + 1);
-    if (name.empty()) return;
-    if (ToLowerAscii(name).find(".exe") == std::string::npos) name += ".exe";
+void LoadPresetIntoEditor(int idx) {
+    if (idx < 0 || idx >= static_cast<int>(gApp.cfg.presets.size())) return;
+    const auto& gp = gApp.cfg.presets[static_cast<size_t>(idx)];
+    gProfDlg.selectedIdx = idx;
+    SetWindowTextA(gProfDlg.editName, gp.name.c_str());
+    SetWindowTextA(gProfDlg.editExe, gp.exe.c_str());
+    gProfDlg.editGain = gp.gainPct;
+    gProfDlg.editAc = gp.autocenterPct;
+    SendMessageA(gProfDlg.sliderGain, TBM_SETPOS, TRUE, gp.gainPct);
+    SendMessageA(gProfDlg.sliderAc, TBM_SETPOS, TRUE, gp.autocenterPct);
+    SendMessageA(gProfDlg.comboMode, CB_SETCURSEL, static_cast<WPARAM>(gp.mode), 0);
+    InvalidateRect(gProfDlg.hwnd, nullptr, FALSE);
+}
 
-    std::string low = ToLowerAscii(name);
-    for (const auto& existing : gApp.cfg.watchedGames) {
-        if (ToLowerAscii(existing) == low) return;
+GamePreset ReadPresetFromEditor() {
+    GamePreset gp{};
+    gp.name = TrimAscii(GetWindowTextString(gProfDlg.editName));
+    std::string rawExe = TrimAscii(GetWindowTextString(gProfDlg.editExe));
+    size_t slash = rawExe.find_last_of("\\/");
+    if (slash != std::string::npos) rawExe = rawExe.substr(slash + 1);
+    if (!rawExe.empty() && ToLowerAscii(rawExe).find(".exe") == std::string::npos) rawExe += ".exe";
+    gp.exe = rawExe;
+    if (gp.name.empty()) gp.name = gp.exe;
+    gp.gainPct = std::clamp(gProfDlg.editGain, 0, 100);
+    gp.autocenterPct = std::clamp(gProfDlg.editAc, 0, 100);
+    int m = static_cast<int>(SendMessageA(gProfDlg.comboMode, CB_GETCURSEL, 0, 0));
+    gp.mode = (m == 1) ? 1 : 0;
+    return gp;
+}
+
+void DrawModeComboItem(const DRAWITEMSTRUCT* dis) {
+    if (!dis) return;
+    HDC hdc = dis->hDC;
+    RECT rc = dis->rcItem;
+    bool selected = (dis->itemState & ODS_SELECTED) != 0;
+    HBRUSH br = CreateSolidBrush(selected ? RGB(44, 52, 70) : kColLogBg);
+    FillRect(hdc, &rc, br);
+    DeleteObject(br);
+    if (dis->itemID != static_cast<UINT>(-1)) {
+        char buf[128]{};
+        if (SendMessageA(dis->hwndItem, CB_GETLBTEXT, dis->itemID, reinterpret_cast<LPARAM>(buf)) != CB_ERR) {
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, kColTextPrimary);
+            HGDIOBJ of = SelectObject(hdc, gApp.fontUi);
+            RECT tr = rc;
+            tr.left += S(8);
+            DrawTextA(hdc, buf, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(hdc, of);
+        }
     }
-    gApp.cfg.watchedGames.push_back(name);
-    PopulateProfilesList();
 }
 
 LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
             gProfDlg.hwnd = hwnd;
+            gProfDlg.editGain = 0;
+            gProfDlg.editAc = 0;
+            gProfDlg.selectedIdx = -1;
+            gProfDlg.statusBanner = "Scan Steam or a game folder to auto-detect driving games, or add presets manually.";
             TryEnableDarkTitleBar(hwnd);
 
             RECT cr{};
             GetClientRect(hwnd, &cr);
             int W = cr.right - cr.left;
             int pad = S(16);
-            int innerW = W - pad * 2;
+            int cardW = W - pad * 2;
+            int innerX = pad + S(12);
+            int innerW = cardW - S(24);
+            int gap = S(8);
 
+            // Top card: Watcher toggles + Scan Steam + Scan Folder
             gProfDlg.chkEnable = CreateOwnerBtn(
-                hwnd, "Enable Game Watcher (checks every 2 seconds)", IDC_PROF_ENABLE,
-                pad + S(8), S(20), innerW - S(16), S(24));
-            gProfDlg.chkCustom = CreateOwnerBtn(
-                hwnd, "Apply Custom Slider Values (unchecked = 0% FFB)", IDC_PROF_USE_CUSTOM,
-                pad + S(8), S(48), innerW - S(16), S(24));
+                hwnd, "Enable Game Watcher (2s)", IDC_PROF_ENABLE,
+                innerX, S(26), S(186), S(24));
             gProfDlg.chkRestore = CreateOwnerBtn(
-                hwnd, "Auto-restore normal FFB when all watched games exit", IDC_PROF_AUTORESTORE,
-                pad + S(8), S(76), innerW - S(16), S(24));
+                hwnd, "Auto-restore on exit", IDC_PROF_AUTORESTORE,
+                innerX + S(194), S(26), S(156), S(24));
+            gProfDlg.btnScanSteam = CreateOwnerBtn(
+                hwnd, "SCAN STEAM", IDC_PROF_SCAN_STEAM,
+                innerX + innerW - S(246), S(22), S(116), S(30));
+            gProfDlg.btnScanFolder = CreateOwnerBtn(
+                hwnd, "SCAN FOLDER...", IDC_PROF_SCAN_FOLDER,
+                innerX + innerW - S(122), S(22), S(122), S(30));
 
+            // Middle card: Preset List
             gProfDlg.list = CreateWindowExA(
                 WS_EX_CLIENTEDGE, "LISTBOX", "",
                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY,
-                pad + S(8), S(128), innerW - S(16), S(120),
+                innerX, S(104), innerW, S(158),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROF_LIST)),
                 GetModuleHandleA(nullptr), nullptr);
             SendMessageA(gProfDlg.list, WM_SETFONT, reinterpret_cast<WPARAM>(gApp.fontUi), TRUE);
-            PopulateProfilesList();
+            PopulateProfilesList(gApp.cfg.presets.empty() ? -1 : 0);
 
-            int btnW = S(86);
-            int gap = S(8);
-            int editW = innerW - S(16) - btnW * 2 - gap * 2;
-            gProfDlg.edit = CreateWindowExA(
+            // Bottom card: Preset Editor
+            int browseW = S(96);
+            int nameW = (innerW - browseW - gap * 2) / 2;
+            int exeW = innerW - nameW - browseW - gap * 2;
+            gProfDlg.editName = CreateWindowExA(
                 WS_EX_CLIENTEDGE, "EDIT", "",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                pad + S(8), S(258), editW, S(28),
-                hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROF_EDIT)),
+                innerX, S(314), nameW, S(26),
+                hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROF_NAME)),
                 GetModuleHandleA(nullptr), nullptr);
-            SendMessageA(gProfDlg.edit, WM_SETFONT, reinterpret_cast<WPARAM>(gApp.fontUi), TRUE);
-            SendMessageA(gProfDlg.edit, EM_SETCUEBANNER, TRUE,
-                         reinterpret_cast<LPARAM>(L"e.g. ParkingSimulator.exe"));
+            SendMessageA(gProfDlg.editName, WM_SETFONT, reinterpret_cast<WPARAM>(gApp.fontUi), TRUE);
+            SendMessageA(gProfDlg.editName, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Game Name (e.g. Parking Simulator)"));
 
-            CreateOwnerBtn(hwnd, "ADD", IDC_PROF_ADD,
-                           pad + S(8) + editW + gap, S(258), btnW, S(28));
-            CreateOwnerBtn(hwnd, "BROWSE...", IDC_PROF_BROWSE,
-                           pad + S(8) + editW + gap * 2 + btnW, S(258), btnW, S(28));
+            gProfDlg.editExe = CreateWindowExA(
+                WS_EX_CLIENTEDGE, "EDIT", "",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                innerX + nameW + gap, S(314), exeW, S(26),
+                hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROF_EXE)),
+                GetModuleHandleA(nullptr), nullptr);
+            SendMessageA(gProfDlg.editExe, WM_SETFONT, reinterpret_cast<WPARAM>(gApp.fontUi), TRUE);
+            SendMessageA(gProfDlg.editExe, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Game .exe (e.g. ParkingSimulator.exe)"));
 
-            CreateOwnerBtn(hwnd, "REMOVE SELECTED", IDC_PROF_REMOVE,
-                           pad + S(8), S(298), S(150), S(32));
-            CreateOwnerBtn(hwnd, "SAVE & CLOSE", IDC_PROF_SAVE,
-                           W - pad - S(148), S(298), S(140), S(32));
+            gProfDlg.btnBrowse = CreateOwnerBtn(
+                hwnd, "BROWSE...", IDC_PROF_BROWSE,
+                innerX + innerW - browseW, S(314), browseW, S(26));
+
+            // Sliders row (side-by-side: Gain on left, Auto-Center on right)
+            int halfW = (innerW - S(16)) / 2;
+            int slW = halfW - S(124);
+            gProfDlg.sliderGain = CreateWindowExA(
+                0, TRACKBAR_CLASSA, "",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
+                innerX + S(74), S(356), slW, S(24),
+                hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROF_SLIDER_GAIN)),
+                GetModuleHandleA(nullptr), nullptr);
+            SendMessageA(gProfDlg.sliderGain, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+            SendMessageA(gProfDlg.sliderGain, TBM_SETPOS, TRUE, 0);
+
+            int rightX = innerX + halfW + S(16);
+            gProfDlg.sliderAc = CreateWindowExA(
+                0, TRACKBAR_CLASSA, "",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
+                rightX + S(82), S(356), slW - S(8), S(24),
+                hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROF_SLIDER_AC)),
+                GetModuleHandleA(nullptr), nullptr);
+            SendMessageA(gProfDlg.sliderAc, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+            SendMessageA(gProfDlg.sliderAc, TBM_SETPOS, TRUE, 0);
+
+            // Mode dropdown + Action buttons row
+            int modeW = S(168);
+            gProfDlg.comboMode = CreateWindowExA(
+                0, "COMBOBOX", "",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS,
+                innerX + S(48), S(396), modeW, S(120),
+                hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROF_MODE)),
+                GetModuleHandleA(nullptr), nullptr);
+            SendMessageA(gProfDlg.comboMode, WM_SETFONT, reinterpret_cast<WPARAM>(gApp.fontUi), TRUE);
+            SendMessageA(gProfDlg.comboMode, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(24));
+            SendMessageA(gProfDlg.comboMode, CB_SETITEMHEIGHT, 0, S(24));
+            SendMessageA(gProfDlg.comboMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Raw HID (0x60)"));
+            SendMessageA(gProfDlg.comboMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("DirectInput One-Shot"));
+            SendMessageA(gProfDlg.comboMode, CB_SETCURSEL, 0, 0);
+
+            int bSaveW = S(116), bTestW = S(92), bRemW = S(86), bCloseW = S(84);
+            int bx = innerX + innerW - (bSaveW + bTestW + bRemW + bCloseW + gap * 3);
+            gProfDlg.btnSave = CreateOwnerBtn(hwnd, "SAVE / ADD", IDC_PROF_SAVE_PRESET, bx, S(396), bSaveW, S(30));
+            bx += bSaveW + gap;
+            gProfDlg.btnTest = CreateOwnerBtn(hwnd, "TEST NOW", IDC_PROF_TEST, bx, S(396), bTestW, S(30));
+            bx += bTestW + gap;
+            gProfDlg.btnRemove = CreateOwnerBtn(hwnd, "REMOVE", IDC_PROF_REMOVE, bx, S(396), bRemW, S(30));
+            bx += bRemW + gap;
+            gProfDlg.btnClose = CreateOwnerBtn(hwnd, "CLOSE", IDC_PROF_CLOSE, bx, S(396), bCloseW, S(30));
+
+            if (!gApp.cfg.presets.empty()) LoadPresetIntoEditor(0);
+
+            // Tooltips (~32.7s)
+            gProfDlg.tooltip = CreateWindowExA(
+                WS_EX_TOPMOST, TOOLTIPS_CLASSA, nullptr,
+                WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                hwnd, nullptr, GetModuleHandleA(nullptr), nullptr);
+            if (gProfDlg.tooltip) {
+                SetWindowPos(gProfDlg.tooltip, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                SendMessageA(gProfDlg.tooltip, TTM_SETMAXTIPWIDTH, 0, S(340));
+                SendMessageA(gProfDlg.tooltip, TTM_SETDELAYTIME, TTDT_INITIAL, 350);
+                SendMessageA(gProfDlg.tooltip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 32767);
+                AddDialogTooltip(gProfDlg.tooltip, gProfDlg.chkEnable, "Polls running processes every 2 seconds and applies the matching game's FFB preset automatically.");
+                AddDialogTooltip(gProfDlg.tooltip, gProfDlg.chkRestore, "Automatically restores normal 100% FFB when all watched games exit.");
+                AddDialogTooltip(gProfDlg.tooltip, gProfDlg.btnScanSteam, "Scans all Steam library folders across drives (from Registry + libraryfolders.vdf) for 50+ popular driving/racing/parking games.");
+                AddDialogTooltip(gProfDlg.tooltip, gProfDlg.btnScanFolder, "Pick any custom games folder to scan (up to depth 3) for driving games and auto-add presets.");
+                AddDialogTooltip(gProfDlg.tooltip, gProfDlg.sliderGain, "Per-game FFB Gain (0% to 100%) applied when this game launches.");
+                AddDialogTooltip(gProfDlg.tooltip, gProfDlg.sliderAc, "Per-game Auto-Center spring strength (0% to 100%) applied when this game launches.");
+                AddDialogTooltip(gProfDlg.tooltip, gProfDlg.comboMode, "Raw HID (0x60) sets firmware gain/autocenter without locking DirectInput (falls back to DirectInput on unsupported PIDs).");
+                AddDialogTooltip(gProfDlg.tooltip, gProfDlg.btnSave, "Saves changes to the selected preset (matching by .exe) or adds a new preset.");
+                AddDialogTooltip(gProfDlg.tooltip, gProfDlg.btnTest, "Immediately applies this preset's Gain, Auto-Center, and Mode to your connected Thrustmaster wheel.");
+                AddDialogTooltip(gProfDlg.tooltip, gProfDlg.btnRemove, "Removes the selected game preset from the list.");
+            }
             return 0;
         }
 
@@ -2003,30 +2221,78 @@ LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HDC hdc = BeginPaint(hwnd, &ps);
             RECT cr{};
             GetClientRect(hwnd, &cr);
+            int W = cr.right - cr.left;
+            int H = cr.bottom - cr.top;
             FillRect(hdc, &cr, gApp.brushBg);
 
-            RECT topBar{0, 0, cr.right, S(4)};
+            RECT topBar{0, 0, W, S(4)};
             HBRUSH rb = CreateSolidBrush(kColRed);
             FillRect(hdc, &topBar, rb);
             DeleteObject(rb);
 
             int pad = S(16);
-            RECT card{pad, S(12), cr.right - pad, cr.bottom - S(14)};
-            FillRoundedRect(hdc, card, S(10), kColCard, kColCardBorder, S(1));
+            int cardW = W - pad * 2;
+            int innerX = pad + S(12);
+            int innerW = cardW - S(24);
+
+            auto drawDlgCard = [&](int y, int h, const char* title) {
+                RECT r{pad, y, pad + cardW, y + h};
+                FillRoundedRect(hdc, r, S(10), kColCard, kColCardBorder, S(1));
+                if (title) {
+                    RECT pip{pad + S(12), y + S(11), pad + S(15), y + S(22)};
+                    HBRUSH pb = CreateSolidBrush(kColRed);
+                    FillRect(hdc, &pip, pb);
+                    DeleteObject(pb);
+                    SetBkMode(hdc, TRANSPARENT);
+                    SelectObject(hdc, gApp.fontSection);
+                    SetTextColor(hdc, kColTextSilver);
+                    TextOutA(hdc, pad + S(22), y + S(9), title, static_cast<int>(std::strlen(title)));
+                }
+            };
+
+            drawDlgCard(S(14), S(48), nullptr);
+            drawDlgCard(S(72), S(202), "CONFIGURED GAME PRESETS");
+            drawDlgCard(S(284), S(158), "PRESET EDITOR");
 
             SetBkMode(hdc, TRANSPARENT);
-            HGDIOBJ of = SelectObject(hdc, gApp.fontSection);
+            HGDIOBJ of = SelectObject(hdc, gApp.fontUi);
             SetTextColor(hdc, kColTextSilver);
-            const char* lbl = "WATCHED GAME EXECUTABLES (.EXE)";
-            TextOutA(hdc, pad + S(10), S(108), lbl, static_cast<int>(std::strlen(lbl)));
+            int halfW = (innerW - S(16)) / 2;
+            int rightX = innerX + halfW + S(16);
+            RECT lg{innerX, S(356), innerX + S(72), S(380)};
+            RECT la{rightX, S(356), rightX + S(80), S(380)};
+            RECT lm{innerX, S(396), innerX + S(46), S(424)};
+            DrawTextA(hdc, "FFB Gain", -1, &lg, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            DrawTextA(hdc, "Auto-Center", -1, &la, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            DrawTextA(hdc, "Mode", -1, &lm, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            char gBuf[16], aBuf[16];
+            std::snprintf(gBuf, sizeof(gBuf), "%d%%", gProfDlg.editGain);
+            std::snprintf(aBuf, sizeof(aBuf), "%d%%", gProfDlg.editAc);
+            SelectObject(hdc, gApp.fontUiBold);
+            SetTextColor(hdc, kColCyan);
+            RECT vg{innerX + halfW - S(46), S(356), innerX + halfW, S(380)};
+            RECT va{innerX + innerW - S(46), S(356), innerX + innerW, S(380)};
+            DrawTextA(hdc, gBuf, -1, &vg, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            DrawTextA(hdc, aBuf, -1, &va, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+            // Status banner at bottom
+            RECT sb{pad, H - S(34), pad + cardW, H - S(10)};
+            SelectObject(hdc, gApp.fontSmall);
+            SetTextColor(hdc, kColTextSilver);
+            DrawTextA(hdc, gProfDlg.statusBanner.c_str(), -1, &sb, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             SelectObject(hdc, of);
+
             EndPaint(hwnd, &ps);
             return 0;
         }
 
-        case WM_DRAWITEM:
-            DrawOwnerButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lp));
+        case WM_DRAWITEM: {
+            auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+            if (dis->CtlType == ODT_COMBOBOX) { DrawModeComboItem(dis); return TRUE; }
+            DrawOwnerButton(dis);
             return TRUE;
+        }
 
         case WM_CTLCOLORLISTBOX:
         case WM_CTLCOLOREDIT: {
@@ -2036,26 +2302,82 @@ LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return reinterpret_cast<LRESULT>(gApp.brushLogBg);
         }
 
+        case WM_CTLCOLORSTATIC: {
+            HWND ctrl = reinterpret_cast<HWND>(lp);
+            if (ctrl == gProfDlg.sliderGain || ctrl == gProfDlg.sliderAc) {
+                SetBkColor(reinterpret_cast<HDC>(wp), kColCard);
+                return reinterpret_cast<LRESULT>(gApp.brushCard);
+            }
+            break;
+        }
+
+        case WM_HSCROLL: {
+            HWND ctrl = reinterpret_cast<HWND>(lp);
+            if (ctrl == gProfDlg.sliderGain) {
+                gProfDlg.editGain = static_cast<int>(SendMessageA(gProfDlg.sliderGain, TBM_GETPOS, 0, 0));
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (ctrl == gProfDlg.sliderAc) {
+                gProfDlg.editAc = static_cast<int>(SendMessageA(gProfDlg.sliderAc, TBM_GETPOS, 0, 0));
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
+        }
+
         case WM_COMMAND: {
             int id = LOWORD(wp);
-            if (HIWORD(wp) == BN_CLICKED) {
+            int code = HIWORD(wp);
+            if (id == IDC_PROF_LIST && code == LBN_SELCHANGE) {
+                int sel = static_cast<int>(SendMessageA(gProfDlg.list, LB_GETCURSEL, 0, 0));
+                if (sel >= 0) LoadPresetIntoEditor(sel);
+                return 0;
+            }
+            if (code == BN_CLICKED) {
                 switch (id) {
                     case IDC_PROF_ENABLE:
                         gApp.cfg.watcherEnabled = !gApp.cfg.watcherEnabled;
                         InvalidateRect(gProfDlg.chkEnable, nullptr, FALSE);
                         break;
-                    case IDC_PROF_USE_CUSTOM:
-                        gApp.cfg.watcherUseCustom = !gApp.cfg.watcherUseCustom;
-                        InvalidateRect(gProfDlg.chkCustom, nullptr, FALSE);
-                        break;
                     case IDC_PROF_AUTORESTORE:
                         gApp.cfg.watcherAutoRestore = !gApp.cfg.watcherAutoRestore;
                         InvalidateRect(gProfDlg.chkRestore, nullptr, FALSE);
                         break;
-                    case IDC_PROF_ADD: {
-                        std::string txt = GetWindowTextString(gProfDlg.edit);
-                        AddGameToProfiles(txt);
-                        SetWindowTextA(gProfDlg.edit, "");
+                    case IDC_PROF_SCAN_STEAM: {
+                        int libCount = 0;
+                        auto found = tmscanner::ScanSteamForDrivingGames(gApp.cfg.presets, libCount);
+                        for (const auto& gp : found) gApp.cfg.presets.push_back(gp);
+                        SaveConfig();
+                        PopulateProfilesList(found.empty() ? gProfDlg.selectedIdx : static_cast<int>(gApp.cfg.presets.size()) - 1);
+                        if (!found.empty()) LoadPresetIntoEditor(static_cast<int>(gApp.cfg.presets.size()) - 1);
+                        gProfDlg.statusBanner = "Steam scan (" + std::to_string(libCount) + " library folder(s)): added " +
+                                                std::to_string(found.size()) + " new driving game(s).";
+                        AppendLog(gProfDlg.statusBanner);
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        break;
+                    }
+                    case IDC_PROF_SCAN_FOLDER: {
+                        BROWSEINFOA bi{};
+                        bi.hwndOwner = hwnd;
+                        bi.lpszTitle = "Select a folder containing your games (e.g. D:\\Games or steamapps\\common)";
+                        bi.ulFlags = BIF_NEWDIALOGSTYLE | BIF_RETURNONLYFSDIRS;
+                        PIDLIST_ABSOLUTE pidl = SHBrowseForFolderA(&bi);
+                        if (pidl) {
+                            char pathBuf[MAX_PATH]{};
+                            if (SHGetPathFromIDListA(pidl, pathBuf)) {
+                                auto found = tmscanner::ScanFolderForDrivingGames(pathBuf, gApp.cfg.presets);
+                                for (const auto& gp : found) gApp.cfg.presets.push_back(gp);
+                                SaveConfig();
+                                PopulateProfilesList(found.empty() ? gProfDlg.selectedIdx : static_cast<int>(gApp.cfg.presets.size()) - 1);
+                                if (!found.empty()) LoadPresetIntoEditor(static_cast<int>(gApp.cfg.presets.size()) - 1);
+                                gProfDlg.statusBanner = "Folder scan (" + std::string(pathBuf) + "): added " +
+                                                        std::to_string(found.size()) + " new driving game(s).";
+                                AppendLog(gProfDlg.statusBanner);
+                                InvalidateRect(hwnd, nullptr, FALSE);
+                            }
+                            CoTaskMemFree(pidl);
+                        }
                         break;
                     }
                     case IDC_PROF_BROWSE: {
@@ -2068,19 +2390,68 @@ LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         ofn.nMaxFile = MAX_PATH;
                         ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
                         if (GetOpenFileNameA(&ofn)) {
-                            AddGameToProfiles(fileBuf);
+                            std::string full(fileBuf);
+                            size_t sl = full.find_last_of("\\/");
+                            std::string exe = (sl != std::string::npos) ? full.substr(sl + 1) : full;
+                            SetWindowTextA(gProfDlg.editExe, exe.c_str());
+                            if (TrimAscii(GetWindowTextString(gProfDlg.editName)).empty()) {
+                                std::string nm = exe;
+                                if (nm.size() > 4) nm.resize(nm.size() - 4);
+                                SetWindowTextA(gProfDlg.editName, nm.c_str());
+                            }
                         }
+                        break;
+                    }
+                    case IDC_PROF_SAVE_PRESET: {
+                        GamePreset gp = ReadPresetFromEditor();
+                        if (gp.exe.empty()) {
+                            gProfDlg.statusBanner = "Enter a game .exe name (or click Browse...) before saving.";
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            break;
+                        }
+                        std::string low = ToLowerAscii(gp.exe);
+                        int matchIdx = -1;
+                        for (size_t i = 0; i < gApp.cfg.presets.size(); ++i) {
+                            if (ToLowerAscii(gApp.cfg.presets[i].exe) == low) { matchIdx = static_cast<int>(i); break; }
+                        }
+                        if (matchIdx >= 0) {
+                            gApp.cfg.presets[static_cast<size_t>(matchIdx)] = gp;
+                            PopulateProfilesList(matchIdx);
+                            gProfDlg.statusBanner = "Updated preset: " + gp.name + " (" + gp.exe + ").";
+                        } else {
+                            gApp.cfg.presets.push_back(gp);
+                            int ni = static_cast<int>(gApp.cfg.presets.size()) - 1;
+                            PopulateProfilesList(ni);
+                            gProfDlg.statusBanner = "Added preset: " + gp.name + " (" + gp.exe + ").";
+                        }
+                        SaveConfig();
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        break;
+                    }
+                    case IDC_PROF_TEST: {
+                        GamePreset gp = ReadPresetFromEditor();
+                        if (gp.exe.empty()) gp.name = "Custom Test";
+                        ApplyGamePreset(gp, "TEST PRESET", false);
+                        gProfDlg.statusBanner = "Tested preset (" + gp.name + ": FFB " +
+                                                std::to_string(gp.gainPct) + "%, AC " + std::to_string(gp.autocenterPct) + "%).";
+                        InvalidateRect(hwnd, nullptr, FALSE);
                         break;
                     }
                     case IDC_PROF_REMOVE: {
                         int sel = static_cast<int>(SendMessageA(gProfDlg.list, LB_GETCURSEL, 0, 0));
-                        if (sel >= 0 && sel < static_cast<int>(gApp.cfg.watchedGames.size())) {
-                            gApp.cfg.watchedGames.erase(gApp.cfg.watchedGames.begin() + sel);
-                            PopulateProfilesList();
+                        if (sel >= 0 && sel < static_cast<int>(gApp.cfg.presets.size())) {
+                            std::string removed = gApp.cfg.presets[static_cast<size_t>(sel)].name;
+                            gApp.cfg.presets.erase(gApp.cfg.presets.begin() + sel);
+                            SaveConfig();
+                            int nextSel = gApp.cfg.presets.empty() ? -1 : std::min(sel, static_cast<int>(gApp.cfg.presets.size()) - 1);
+                            PopulateProfilesList(nextSel);
+                            if (nextSel >= 0) LoadPresetIntoEditor(nextSel);
+                            gProfDlg.statusBanner = "Removed preset: " + removed + ".";
+                            InvalidateRect(hwnd, nullptr, FALSE);
                         }
                         break;
                     }
-                    case IDC_PROF_SAVE:
+                    case IDC_PROF_CLOSE:
                         SendMessageA(hwnd, WM_CLOSE, 0, 0);
                         break;
                     default: break;
@@ -2097,10 +2468,10 @@ LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyWindow(hwnd);
             gProfDlg = {};
             if (gApp.cfg.watcherEnabled) {
-                AppendLog("Game Profiles saved (" + std::to_string(gApp.cfg.watchedGames.size()) + " watched .exe, watcher ON).");
+                AppendLog("Game Profiles saved (" + std::to_string(gApp.cfg.presets.size()) + " preset(s), watcher ON).");
                 PollGameWatcher();
             } else {
-                AppendLog("Game Profiles saved (watcher OFF).");
+                AppendLog("Game Profiles saved (" + std::to_string(gApp.cfg.presets.size()) + " preset(s), watcher OFF).");
             }
             return 0;
     }
@@ -2122,7 +2493,7 @@ void OpenGameProfilesDialog(HWND parent) {
     }
 
     DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-    RECT rc{0, 0, S(480), S(352)};
+    RECT rc{0, 0, S(700), S(486)};
     AdjustWindowRectEx(&rc, style, FALSE, 0);
     int w = rc.right - rc.left;
     int h = rc.bottom - rc.top;
@@ -2134,7 +2505,7 @@ void OpenGameProfilesDialog(HWND parent) {
 
     EnableWindow(parent, FALSE);
     HWND dlg = CreateWindowExA(
-        WS_EX_DLGMODALFRAME, cls, "Game Profiles \x97 Process Watcher",
+        WS_EX_DLGMODALFRAME, cls, "Game Profiles & Driving Game Scanner",
         style, x, y, w, h, parent, nullptr, GetModuleHandleA(nullptr), nullptr);
     if (!dlg) {
         EnableWindow(parent, TRUE);
@@ -2537,6 +2908,7 @@ struct CliOptions {
     bool silent = false;
     bool minimized = false;
     bool showHelp = false;
+    std::string scanFolder;
 };
 
 std::vector<std::string> SplitCommandLine() {
@@ -2566,6 +2938,7 @@ CliOptions ParseCli(const std::vector<std::string>& args) {
         else if (a == "--silent") { opt.silent = true; }
         else if (a == "--minimized") { opt.minimized = true; }
         else if (a == "--help" || a == "-h" || a == "/?") { opt.showHelp = true; opt.headless = true; }
+        else if (a == "--scan-folder" && i + 1 < args.size()) { opt.scanFolder = args[++i]; opt.headless = true; }
         else if (a == "--gain" && i + 1 < args.size()) {
             opt.hasGain = true;
             opt.gain = std::clamp(std::atoi(args[++i].c_str()), 0, 100);
@@ -2595,6 +2968,18 @@ void EmitCliOutput(const std::string& text, bool silent, bool isHelp) {
 }
 
 int RunHeadlessCli(const CliOptions& opt) {
+    if (!opt.scanFolder.empty()) {
+        LoadConfig();
+        auto found = tmscanner::ScanFolderForDrivingGames(opt.scanFolder, gApp.cfg.presets);
+        for (const auto& gp : found) gApp.cfg.presets.push_back(gp);
+        SaveConfig();
+        std::ostringstream oss;
+        oss << "Scanned " << opt.scanFolder << ": found " << found.size() << " driving game(s)\n";
+        for (const auto& gp : found) oss << "  - " << gp.name << " (" << gp.exe << ")\n";
+        EmitCliOutput(oss.str(), opt.silent, false);
+        return found.empty() ? 1 : 0;
+    }
+
     if (opt.showHelp) {
         const std::string usage =
             std::string("TM FFB ZERO ") + kAppVersion + " (Unofficial Thrustmaster FFB Killswitch)\n"
