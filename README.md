@@ -34,7 +34,7 @@ Raw HID (`0x60`) commands are **only** sent to USB PIDs verified against the ope
 
 | Wheel Model | USB PID (PC Mode) | DirectInput FFB Off | Raw HID (`0x60`) | Status |
 | :--- | :--- | :---: | :---: | :---: |
-| **T248 / T248X** | `0xB696` | Supported | Verified (64-byte) | Not yet tested |
+| **T248 / T248X** | `0xB696` | Supported | Verified (64-byte) | **Tested** (T248X via Raw HID in CarX Drift) |
 | **T300RS (PS3 Normal / PC)** | `0xB66E` | Supported | Verified (64-byte) | Not yet tested |
 | **T300RS (PS3 Advanced)** | `0xB66F` | Supported | Verified (64-byte) | Not yet tested |
 | **T300RS (PS4 Normal)** | `0xB66D` | Supported | Verified (32-byte) | Not yet tested |
