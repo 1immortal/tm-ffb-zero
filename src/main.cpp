@@ -11,6 +11,7 @@
 #include <commctrl.h>
 #include <dinput.h>
 #include <setupapi.h>
+#include <shellapi.h>
 #include <hidsdi.h>
 #include <hidpi.h>
 
@@ -40,6 +41,7 @@ enum ControlId : int {
     IDC_BTN_DIAG     = 1007,
     IDC_BTN_CLEAR    = 1008,
     IDC_EDIT_LOG     = 1009,
+    IDC_BTN_REPORT   = 1010,
 };
 
 // Motorsport / Racing Color Palette
@@ -144,6 +146,7 @@ struct AppState {
     HWND btnRestore = nullptr;
     HWND btnDiag = nullptr;
     HWND btnClear = nullptr;
+    HWND btnReport = nullptr;
     HWND editLog = nullptr;
     HWND tooltip = nullptr;
 
@@ -840,9 +843,9 @@ void ActionRestoreNormalFfb() {
     AppendLog(log.str());
 }
 
-void ActionCopyDiagnostics() {
+std::string BuildDiagnosticsText() {
     std::ostringstream diag;
-    diag << "=== TM FFB ZERO v1.0.2 DIAGNOSTICS (VID 0x044F ONLY) ===\r\n";
+    diag << "=== TM FFB ZERO v1.0.3 DIAGNOSTICS (VID 0x044F ONLY) ===\r\n";
     diag << "DirectInput Thrustmaster devices: " << gApp.devices.size() << "\r\n";
 
     for (size_t i = 0; i < gApp.devices.size(); ++i) {
@@ -901,9 +904,129 @@ void ActionCopyDiagnostics() {
     }
     diag << "=== END DIAGNOSTICS ===";
 
-    std::string out = diag.str();
+    return diag.str();
+}
+
+void ActionCopyDiagnostics() {
+    std::string out = BuildDiagnosticsText();
     bool copied = CopyTextToClipboard(gApp.hwnd, out);
     AppendLog(out + (copied ? "\n==> Diagnostics copied to clipboard!" : "\n[!] Could not open clipboard."));
+}
+
+std::string GetWindowTextString(HWND h) {
+    if (!h) return {};
+    int len = GetWindowTextLengthA(h);
+    if (len <= 0) return {};
+    std::string s(static_cast<size_t>(len) + 1, '\0');
+    int got = GetWindowTextA(h, &s[0], len + 1);
+    s.resize(static_cast<size_t>(got > 0 ? got : 0));
+    return s;
+}
+
+// The app stores UI text as Windows-1252 (ANSI). Convert to UTF-8 for URLs.
+std::string AnsiToUtf8(const std::string& ansi) {
+    if (ansi.empty()) return {};
+    int wn = MultiByteToWideChar(CP_ACP, 0, ansi.data(), static_cast<int>(ansi.size()), nullptr, 0);
+    if (wn <= 0) return ansi;
+    std::wstring w(static_cast<size_t>(wn), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, ansi.data(), static_cast<int>(ansi.size()), &w[0], wn);
+    int un = WideCharToMultiByte(CP_UTF8, 0, w.data(), wn, nullptr, 0, nullptr, nullptr);
+    if (un <= 0) return ansi;
+    std::string u(static_cast<size_t>(un), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), wn, &u[0], un, nullptr, nullptr);
+    return u;
+}
+
+std::string PercentEncode(const std::string& in) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(in.size() * 3);
+    for (unsigned char c : in) {
+        bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                          (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
+        if (unreserved) {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(hex[c >> 4]);
+            out.push_back(hex[c & 0x0F]);
+        }
+    }
+    return out;
+}
+
+constexpr size_t kMaxIssueUrlLength = 3000;
+
+void ActionReportIssue() {
+    const std::string diag = BuildDiagnosticsText();
+    const std::string logText = GetWindowTextString(gApp.editLog);
+
+    std::string wheel = "No Thrustmaster wheel detected";
+    const DeviceInfo* sel = CurrentDevice();
+    if (sel) {
+        wheel = std::string(sel->inst.tszProductName) + " (044F:" + Hex16(sel->pid) + ")";
+    }
+
+    std::string full = diag;
+    if (!logText.empty()) {
+        full += "\r\n\r\n=== TELEMETRY LOG ===\r\n" + logText;
+    }
+    bool copied = CopyTextToClipboard(gApp.hwnd, full);
+
+    const std::string title = "TM FFB ZERO v1.0.3 issue: " + wheel;
+    const std::string intro =
+        "**App version:** v1.0.3\n"
+        "**Wheel:** " + wheel + "\n\n"
+        "### What happened?\n\n"
+        "_Describe the problem here (what you clicked, what you expected, what the wheel did)._\n\n"
+        "### Diagnostics\n\n";
+    const std::string outro = "\n\n---\n_UNOFFICIAL community tool, not affiliated with Thrustmaster._\n";
+    const std::string truncNote =
+        "\n\n_[Truncated: the full diagnostics and telemetry log were copied to your clipboard"
+        " \x97 paste them here (Ctrl+V).]_";
+
+    const std::string prefix = "https://github.com/1immortal/tm-ffb-zero/issues/new?title=" +
+                               PercentEncode(AnsiToUtf8(title)) + "&body=";
+
+    std::string details = AnsiToUtf8(diag);
+    std::string norm;
+    for (char c : details) if (c != '\r') norm.push_back(c);
+    details.swap(norm);
+
+    auto buildBody = [&](const std::string& d, bool truncated) {
+        return intro + "```" "text\n" + d + "\n" "```" + (truncated ? truncNote : std::string()) + outro;
+    };
+
+    std::string url = prefix + PercentEncode(buildBody(details, false));
+    bool truncated = false;
+    if (url.size() > kMaxIssueUrlLength) {
+        truncated = true;
+        size_t keep = details.size();
+        while (keep > 0) {
+            keep = keep > 40 ? keep - 40 : 0;
+            while (keep > 0 && (static_cast<unsigned char>(details[keep]) & 0xC0) == 0x80) --keep;
+            url = prefix + PercentEncode(buildBody(details.substr(0, keep), true));
+            if (url.size() <= kMaxIssueUrlLength) break;
+        }
+    }
+
+    std::ostringstream log;
+    log << "--- REPORT ISSUE ---\n"
+        << "  Wheel: " << wheel << "\n"
+        << "  Full diagnostics" << (logText.empty() ? "" : " + telemetry log")
+        << (copied ? " copied to clipboard." : ": [!] could not open clipboard.") << "\n"
+        << "  Issue URL length: " << url.size() << " chars"
+        << (truncated ? " (diagnostics truncated in URL; full text is in the clipboard)" : "") << "\n";
+
+    HINSTANCE res = ShellExecuteA(gApp.hwnd, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    INT_PTR code = reinterpret_cast<INT_PTR>(res);
+    if (code > 32) {
+        log << "  ==> Opened the pre-filled GitHub issue page in your default browser. Review it and click Submit.";
+    } else {
+        log << "  [FAIL] ShellExecuteA returned " << code
+            << ". Open https://github.com/1immortal/tm-ffb-zero/issues/new manually and paste the diagnostics from your clipboard.";
+    }
+    AppendLog(log.str());
 }
 
 // -----------------------------------------------------------------------------
@@ -959,7 +1082,7 @@ void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
     } else {
         bg = pressed ? kColBtnPress : (hovered ? kColBtnHover : kColBtnBg);
         border = hovered ? RGB(82, 96, 126) : kColBtnBorder;
-        if (id == IDC_BTN_DI_ONCE || id == IDC_BTN_DI_HOLD) {
+        if (id == IDC_BTN_DI_ONCE || id == IDC_BTN_DI_HOLD || id == IDC_BTN_REPORT) {
             hasLeftAccent = true;
             accentCol = kColRed;
         }
@@ -1357,6 +1480,9 @@ void CreateTooltips(HWND hwnd) {
     AddTooltip(gApp.btnDiag,
         "Prints full DirectInput capabilities, current gain/autocenter settings, and all Thrustmaster "
         "HID interfaces to the log and copies everything to your clipboard for troubleshooting.");
+    AddTooltip(gApp.btnReport,
+        "Opens a pre-filled GitHub issue on 1immortal/tm-ffb-zero in your browser with your wheel info, "
+        "app version, and diagnostics. Also copies full diagnostics to your clipboard.");
     AddTooltip(gApp.btnClear, "Clears the telemetry log.");
 }
 
@@ -1406,12 +1532,16 @@ void CreateChildControls(HWND hwnd) {
         innerX + halfW + gap, btnY2, innerW - halfW - gap, btnH2);
 
     int btnY3 = btnY2 + btnH2 + S(10);
+    int thirdW = (innerW - gap * 2) / 3;
     gApp.btnRestore = CreateOwnerBtn(
         hwnd, "RESTORE NORMAL FFB", IDC_BTN_RESTORE,
-        innerX, btnY3, halfW, btnH2);
+        innerX, btnY3, thirdW, btnH2);
     gApp.btnDiag = CreateOwnerBtn(
         hwnd, "COPY DIAGNOSTICS", IDC_BTN_DIAG,
-        innerX + halfW + gap, btnY3, innerW - halfW - gap, btnH2);
+        innerX + thirdW + gap, btnY3, thirdW, btnH2);
+    gApp.btnReport = CreateOwnerBtn(
+        hwnd, "REPORT ISSUE", IDC_BTN_REPORT,
+        innerX + (thirdW + gap) * 2, btnY3, innerW - (thirdW + gap) * 2, btnH2);
 
     // Telemetry Log header Clear button + Edit box
     int footerH = S(34);
@@ -1448,7 +1578,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (FAILED(hr) || !gApp.di) {
                 AppendLog("ERROR: DirectInput8Create failed: " + FormatHr(hr));
             } else {
-                AppendLog("TM FFB ZERO v1.0.2 ready (Unofficial community tool \x97 not affiliated with Thrustmaster).");
+                AppendLog("TM FFB ZERO v1.0.3 ready (Unofficial community tool \x97 not affiliated with Thrustmaster).");
                 RefreshDeviceList(true);
             }
             return 0;
@@ -1516,6 +1646,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     case IDC_BTN_DI_HOLD: ActionToggleHoldLock(); break;
                     case IDC_BTN_RESTORE: ActionRestoreNormalFfb(); break;
                     case IDC_BTN_DIAG:    ActionCopyDiagnostics(); break;
+                    case IDC_BTN_REPORT:  ActionReportIssue(); break;
                     case IDC_BTN_CLEAR:   SetWindowTextA(gApp.editLog, ""); break;
                     default: break;
                 }

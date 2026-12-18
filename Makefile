@@ -1,7 +1,7 @@
 CXX      := x86_64-w64-mingw32-g++
 WINDRES  := x86_64-w64-mingw32-windres
 CXXFLAGS := -mwindows -std=c++17 -O2 -Wall -Wextra -Werror -s -static -static-libgcc -static-libstdc++
-LIBS     := -ldinput8 -ldxguid -lole32 -lhid -lsetupapi -lcomctl32 -lgdi32 -luser32
+LIBS     := -ldinput8 -ldxguid -lole32 -lhid -lsetupapi -lcomctl32 -lgdi32 -luser32 -lshell32
 TARGET   := TM-FFB-Zero.exe
 RES_OBJ  := resource.o
 
