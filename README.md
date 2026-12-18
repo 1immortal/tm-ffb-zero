@@ -6,7 +6,7 @@
 
 ---
 
-![TM FFB ZERO v2.2.1 main window](assets/screenshot-main.png)
+![TM FFB ZERO v2.2.2 main window](assets/screenshot-main.png)
 
 ![Hover tooltip explaining the Raw HID kill option](assets/screenshot-tooltip.png)
 
@@ -18,7 +18,7 @@ Hover over any control to see a detailed explanation (~32.7 s display time).
 
 **TM FFB ZERO** is a lightweight, zero-dependency native Windows (x64) GUI & CLI utility designed to disable or fine-tune Force Feedback (`0%–100%`) across all games on **Thrustmaster** steering wheels (`VID 0x044F`), including wheels whose official control panel enforces a minimum FFB floor (such as the T248 / T248X's 20% minimum).
 
-## Features (v2.2.1)
+## Features (v2.2.2)
 
 - **Strictly Thrustmaster-only (`VID 0x044F`)** — automatically filters out non-Thrustmaster controllers and gamepads.
 - **Racing-themed native Win32 GUI** — dark carbon & racing-red motorsport interface, per-monitor DPI aware, dark Windows title bar, zero external runtime dependencies (only built-in Windows DLLs).
@@ -31,8 +31,8 @@ Hover over any control to see a detailed explanation (~32.7 s display time).
 - **Custom Strength Sliders (0%–100%, Raw HID `0x60`):** Fine-tune **FFB Gain** and **Auto-Center** independently (even below Thrustmaster's 20% minimum, e.g. 5% or 10%) and save them with **Apply Custom**. You can also type an exact percentage into the editable numeric box next to each slider (kept in sync both ways, clamped to 0-100). Note: Thrustmaster firmware multiplies Auto-Center by Global Gain, so FFB Gain > 0% is required to feel Auto-Center.
 - **System Tray & Customizable Global Hotkey:** Minimize cleanly to the Windows system tray (double-click to restore; right-click to Show/Hide, Toggle FFB, or Exit) and optionally toggle 0% / 100% FFB mid-game with a global hotkey (default `Ctrl+Alt+F`). Click **CHANGE...** beside the Hotkey checkbox to open **Set Global Hotkey**, press any combination (Ctrl/Alt/Shift + A-Z, 0-9, F1-F12, etc., or F1-F12 alone), then **Save** (or **Reset Default**). The chosen hotkey is shown in the checkbox label, tray menu/tooltip and log, and saved as `HotkeyMods` / `HotkeyVk` in `tm-ffb-zero.ini`.
 - **Driving Game Scanner & Per-Game Presets (Process Watcher):** Click **Game Profiles...** to **Scan Steam** (reads Registry + `libraryfolders.vdf` across all drives) or **Scan Folder...** (any custom games directory up to depth 3) against a built-in catalog of 50+ driving, racing, drifting, trucking, and parking games plus a smart folder heuristic. Assign each game its own **FFB Gain %**, **Auto-Center %**, and **Mode** (`Raw HID` or `DirectInput`), test presets immediately with **Test Now**, and **SAVE / ADD** applies the preset live if that game is currently running, and let the 2-second process watcher auto-apply on launch and auto-restore normal FFB on exit. Persisted in `tm-ffb-zero.ini` (`[Preset.0]`, `[Preset.1]`, ...).
-- **Built-in GitHub Update Checker & Self-Updater:** Click **CHECK UPDATES** (in the Telemetry Log header) to check GitHub Releases for `1immortal/tm-ffb-zero` over HTTPS (WinHTTP). If a newer version exists, TM FFB ZERO offers to download the release `TM-FFB-Zero.exe` (or the portable zip as fallback), verifies it, replaces itself via a small temporary updater script, and restarts with your settings and presets kept. A silent background check runs at most once a day (`LastUpdateCheckEpoch` in `tm-ffb-zero.ini`), including while minimized to the tray; when an update is found the button turns into a highlighted **UPDATE vX.Y.Z** badge (plus a tray notification if minimized). No popup interrupts you at launch.
-- **Windows Installer:** `TM-FFB-Zero-v2.2.1-Setup.exe` installs per-user into `%LOCALAPPDATA%\Programs\TM FFB ZERO` without administrator rights, with optional desktop shortcut and optional start-with-Windows (minimized), Start Menu shortcuts, and a standard uninstall entry. Upgrades keep `tm-ffb-zero.ini`.
+- **Built-in GitHub Update Checker & Self-Updater:** Click **CHECK UPDATES** (in the Telemetry Log header) to check GitHub Releases for `1immortal/tm-ffb-zero` over HTTPS (WinHTTP). If a newer version exists, TM FFB ZERO offers to download the release `TM-FFB-Zero.exe` (or the portable zip as fallback), verifies it, replaces itself via a small temporary updater script, and restarts with your settings and presets kept. A silent background check runs at most once a day (`LastUpdateCheckEpoch` in `tm-ffb-zero.ini`), including while minimized to the tray; it can be turned off with `AutoCheckUpdates=0` in `tm-ffb-zero.ini` or by unchecking **Daily update check** in the Setup installer (the **CHECK UPDATES** button always works). v2.2.2 fixes the self-updater wrongly reporting that the app folder is not writable. When an update is found the button turns into a highlighted **UPDATE vX.Y.Z** badge (plus a tray notification if minimized). No popup interrupts you at launch.
+- **Windows Installer:** `TM-FFB-Zero-v2.2.2-Setup.exe` installs per-user into `%LOCALAPPDATA%\Programs\TM FFB ZERO` without administrator rights, with optional desktop shortcut and optional start-with-Windows (minimized), Start Menu shortcuts, and a standard uninstall entry. Upgrades keep `tm-ffb-zero.ini`.
 - **Auto-Apply on Startup & Wheel Plug-In:** Listens for USB HID arrival/removal (`WM_DEVICECHANGE`) to automatically rescan Thrustmaster wheels and optionally auto-apply your FFB setting on startup or plug-in.
 - **Headless CLI Flags:** Run from shortcuts, batch scripts, or Steam Launch Options without opening the GUI.
 
@@ -83,7 +83,7 @@ Raw HID (`0x60`) commands are **only** sent to USB PIDs verified against the ope
 
 ## Quick Start (Windows)
 
-1. Download **`TM-FFB-Zero-v2.2.1-Setup.exe`** (recommended) from the [Releases](../../releases) page and run it, or download the portable `TM-FFB-Zero-v2.2.1-win64.zip` and extract `TM-FFB-Zero.exe`.
+1. Download **`TM-FFB-Zero-v2.2.2-Setup.exe`** (recommended) from the [Releases](../../releases) page and run it, or download the portable `TM-FFB-Zero-v2.2.2-win64.zip` and extract `TM-FFB-Zero.exe`.
 2. Connect your Thrustmaster wheel in **PC mode** and let it finish its startup calibration.
 3. Run `TM-FFB-Zero.exe` (the portable zip needs no installation).
    - **Windows SmartScreen note:** Because this is an unsigned open-source community binary, Windows Defender SmartScreen may show a warning on first run. Click **More info → Run anyway** (or build it yourself from source below).
@@ -117,7 +117,7 @@ x86_64-w64-mingw32-g++ -mwindows -std=c++17 -O2 -Wall -Wextra -Werror -s \
 Build the Windows installer (requires NSIS `makensis`):
 
 ```bash
-make installer   # -> /workspace/TM-FFB-Zero-v2.2.1-Setup.exe
+make installer   # -> /workspace/TM-FFB-Zero-v2.2.2-Setup.exe
 ```
 
 ## License

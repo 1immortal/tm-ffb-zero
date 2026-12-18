@@ -18,7 +18,7 @@ $(TARGET): src/main.cpp src/game_scanner.h src/updater.h $(RES_OBJ)
 clean:
 	rm -f $(TARGET) $(RES_OBJ)
 
-VERSION := 2.2.1
+VERSION := 2.2.2
 
 installer: $(TARGET)
 	makensis -DAPP_VERSION=$(VERSION) installer/tm-ffb-zero.nsi

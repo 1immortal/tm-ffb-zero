@@ -9,7 +9,7 @@ Unicode true
 !include "FileFunc.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "2.2.1"
+  !define APP_VERSION "2.2.2"
 !endif
 
 !define APP_NAME "TM FFB ZERO"
@@ -43,9 +43,24 @@ BrandingText "TM FFB ZERO - Unofficial community tool (not affiliated with Thrus
 
 !insertmacro MUI_LANGUAGE "English"
 
-Section "!Core application (required)" SecCore
+Section "!Core app (required)" SecCore
   SectionIn RO
-  nsExec::ExecToLog 'taskkill /IM ${APP_EXE} /F'
+  ; Close a running TM-FFB-Zero.exe (e.g. sitting in the tray) before overwriting it.
+  nsExec::ExecToStack 'tasklist /NH /FI "IMAGENAME eq ${APP_EXE}"'
+  Pop $0
+  Pop $1
+  ${If} $1 != ""
+    Push $1
+    Push "${APP_EXE}"
+    Call StrContainsRunning
+    Pop $2
+    ${If} $2 == "yes"
+      DetailPrint "Closing running ${APP_EXE}..."
+      nsExec::ExecToLog 'taskkill /IM ${APP_EXE} /F'
+      Pop $0
+      Sleep 1500
+    ${EndIf}
+  ${EndIf}
   SetOutPath "$INSTDIR"
   File "..\TM-FFB-Zero.exe"
   File "..\README.md"
@@ -73,15 +88,56 @@ Section "Desktop shortcut" SecDesktop
   CreateShortcut "$DESKTOP\TM FFB ZERO.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
 SectionEnd
 
-Section /o "Start with Windows (minimized to tray)" SecStartup
+Section /o "Start with Windows" SecStartup
   WriteRegStr HKCU "${RUN_KEY}" "TM FFB ZERO" '"$INSTDIR\${APP_EXE}" --minimized'
+SectionEnd
+
+Section "Daily update check" SecDailyUpdate
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "TM FFB ZERO application and README (required)."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Create a TM FFB ZERO shortcut on your desktop."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecStartup} "Launch TM FFB ZERO minimized to the system tray when you sign in to Windows."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecStartup} "Launch TM FFB ZERO minimized to the system tray (started with --minimized) when you sign in to Windows."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecDailyUpdate} "Let TM FFB ZERO check GitHub for a new version once a day in the background. The CHECK UPDATES button always works."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
+
+Section -ApplyDailyUpdateSetting
+  ${If} ${SectionIsSelected} ${SecDailyUpdate}
+    WriteINIStr "$INSTDIR\tm-ffb-zero.ini" "Settings" "AutoCheckUpdates" "1"
+  ${Else}
+    WriteINIStr "$INSTDIR\tm-ffb-zero.ini" "Settings" "AutoCheckUpdates" "0"
+  ${EndIf}
+SectionEnd
+
+Function StrContainsRunning
+  ; stack: needle, haystack -> "yes"/"no"
+  Exch $R1 ; needle
+  Exch
+  Exch $R2 ; haystack
+  Push $R3
+  Push $R4
+  Push $R5
+  StrLen $R3 $R1
+  StrCpy $R5 0
+  loop:
+    StrCpy $R4 $R2 $R3 $R5
+    StrCmp $R4 "" no
+    StrCmp $R4 $R1 yes
+    IntOp $R5 $R5 + 1
+    Goto loop
+  yes:
+    StrCpy $R1 "yes"
+    Goto done
+  no:
+    StrCpy $R1 "no"
+  done:
+  Pop $R5
+  Pop $R4
+  Pop $R3
+  Pop $R2
+  Exch $R1
+FunctionEnd
 
 Section "Uninstall"
   nsExec::ExecToLog 'taskkill /IM ${APP_EXE} /F'

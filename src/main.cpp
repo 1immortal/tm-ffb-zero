@@ -39,7 +39,7 @@ namespace {
 
 constexpr uint16_t kVidThrustmaster = 0x044F;
 constexpr int kAppIconId = 101;
-constexpr const char* kAppVersion = "v2.2.1";
+constexpr const char* kAppVersion = "v2.2.2";
 using tmscanner::GamePreset;
 
 constexpr UINT WM_TRAYICON = WM_APP + 1;
@@ -211,6 +211,7 @@ struct AppConfig {
     bool watcherEnabled = false;
     bool watcherAutoRestore = true;
     long long lastUpdateCheckEpoch = 0;
+    bool autoCheckUpdates = true;
     std::vector<GamePreset> presets;
 };
 
@@ -512,6 +513,7 @@ void LoadConfig() {
     gApp.cfg.hotkeyVk = static_cast<UINT>(GetPrivateProfileIntA("Settings", "HotkeyVk", 'F', f));
     if (gApp.cfg.hotkeyVk == 0 || gApp.cfg.hotkeyVk > 0xFE) gApp.cfg.hotkeyVk = 'F';
     gApp.cfg.autoApplyOnConnect = GetPrivateProfileIntA("Settings", "AutoApplyOnConnect", 0, f) != 0;
+    gApp.cfg.autoCheckUpdates = GetPrivateProfileIntA("Settings", "AutoCheckUpdates", 1, f) != 0;
     gApp.cfg.watcherEnabled = GetPrivateProfileIntA("Watcher", "Enabled", 0, f) != 0;
     gApp.cfg.watcherAutoRestore = GetPrivateProfileIntA("Watcher", "AutoRestore", 1, f) != 0;
     {
@@ -574,6 +576,7 @@ void SaveConfig() {
     writeInt("Settings", "HotkeyMods", static_cast<int>(gApp.cfg.hotkeyMods));
     writeInt("Settings", "HotkeyVk", static_cast<int>(gApp.cfg.hotkeyVk));
     writeInt("Settings", "AutoApplyOnConnect", gApp.cfg.autoApplyOnConnect ? 1 : 0);
+    writeInt("Settings", "AutoCheckUpdates", gApp.cfg.autoCheckUpdates ? 1 : 0);
     {
         char buf[32];
         std::snprintf(buf, sizeof(buf), "%lld", gApp.cfg.lastUpdateCheckEpoch);
@@ -1712,6 +1715,7 @@ void StartUpdateCheck(bool manual) {
 }
 
 void MaybeAutoUpdateCheck(const char* why) {
+    if (!gApp.cfg.autoCheckUpdates) return;
     long long now = NowEpochSec();
     if (gApp.cfg.lastUpdateCheckEpoch > 0 && now - gApp.cfg.lastUpdateCheckEpoch < kUpdateCheckIntervalSec) return;
     if (gApp.updateCheckRunning || gApp.updateDownloadRunning) return;
@@ -1903,19 +1907,28 @@ bool WriteUpdaterScript(const std::string& newExe, const std::string& curExe, st
     return true;
 }
 
-bool CanWriteFile(const std::string& path) {
-    HANDLE h = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+// Checks whether the folder containing the running exe is writable by creating a
+// temporary probe file there. (Opening the running exe itself with GENERIC_WRITE
+// always fails with ERROR_SHARING_VIOLATION on Windows, even in a writable folder.)
+bool CanWriteExeDirectory(const std::string& exePath) {
+    size_t slash = exePath.find_last_of("\\/");
+    if (slash == std::string::npos) return false;
+    std::string dir = exePath.substr(0, slash);
+    if (dir.size() == 2 && dir[1] == ':') dir += '\\';  // "C:" -> "C:\\"
+    std::string probe = dir + "\\.tm-ffb-zero-write-test-" + std::to_string(GetCurrentProcessId()) + ".tmp";
+    HANDLE h = CreateFileA(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
-    CloseHandle(h);
+    CloseHandle(h);  // FILE_FLAG_DELETE_ON_CLOSE removes the probe file
+    DeleteFileA(probe.c_str());  // harmless no-op if already deleted
     return true;
 }
 
 void StartUpdateDownload(HWND owner) {
     if (gApp.updateDownloadRunning) return;
     std::string cur = CurrentExePath();
-    if (cur.empty() || !CanWriteFile(cur)) {
-        AppendLog("[!] Update: the current TM-FFB-Zero.exe location is not writable (" + cur + ").");
+    if (cur.empty() || !CanWriteExeDirectory(cur)) {
+        AppendLog("[!] Update: the folder containing TM-FFB-Zero.exe is not writable (" + cur + ").");
         OfferOpenReleasesPage(owner, "TM FFB ZERO cannot replace its own executable because the folder is not writable.\n"
                                      "You can install the update manually (or reinstall with the Setup installer into your user Programs folder).");
         return;
