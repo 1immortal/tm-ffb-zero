@@ -1,4 +1,4 @@
-// TM FFB ZERO v2.0.0 \x97 Unofficial Force Feedback Killswitch for Thrustmaster Wheels
+// TM FFB ZERO v2.2.0 \x97 Unofficial Force Feedback Killswitch for Thrustmaster Wheels
 // UNOFFICIAL COMMUNITY TOOL \x97 Not affiliated with, endorsed by, or connected to
 // Thrustmaster (Guillemot Corporation).
 //
@@ -18,6 +18,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <tlhelp32.h>
+#include <winhttp.h>
 
 #include <algorithm>
 #include <array>
@@ -32,12 +33,13 @@
 #include <vector>
 
 #include "game_scanner.h"
+#include "updater.h"
 
 namespace {
 
 constexpr uint16_t kVidThrustmaster = 0x044F;
 constexpr int kAppIconId = 101;
-constexpr const char* kAppVersion = "v2.1.0";
+constexpr const char* kAppVersion = "v2.2.0";
 using tmscanner::GamePreset;
 
 constexpr UINT WM_TRAYICON = WM_APP + 1;
@@ -46,6 +48,13 @@ constexpr int kHotkeyToggleId = 1;
 
 constexpr UINT_PTR IDT_GAME_WATCHER = 101;
 constexpr UINT_PTR IDT_DEVICE_DEBOUNCE = 102;
+constexpr UINT_PTR IDT_UPDATE_STARTUP = 103;
+constexpr UINT_PTR IDT_UPDATE_HOURLY = 104;
+constexpr UINT WM_UPDATE_CHECK_DONE = WM_APP + 10;
+constexpr UINT WM_UPDATE_DOWNLOAD_DONE = WM_APP + 11;
+constexpr long long kUpdateCheckIntervalSec = 86400;
+constexpr const char* kAutocenterGainHint =
+    "Note: Thrustmaster firmware multiplies Auto-Center by Global Gain, so FFB Gain > 0% is required to feel Auto-Center.";
 
 // Control IDs (Main Window)
 enum ControlId : int {
@@ -66,6 +75,10 @@ enum ControlId : int {
     IDC_CHK_HOTKEY        = 1015,
     IDC_CHK_AUTO_APPLY    = 1016,
     IDC_BTN_PROFILES      = 1017,
+    IDC_BTN_CHECK_UPDATES = 1018,
+    IDC_EDIT_GAIN_PCT     = 1019,
+    IDC_EDIT_AC_PCT       = 1020,
+    IDC_BTN_HOTKEY_SET    = 1021,
 };
 
 // Tray Menu IDs
@@ -92,6 +105,8 @@ enum ProfileCtrlId : int {
     IDC_PROF_TEST         = 3013,
     IDC_PROF_REMOVE       = 3014,
     IDC_PROF_CLOSE        = 3015,
+    IDC_PROF_EDIT_GAIN    = 3016,
+    IDC_PROF_EDIT_AC      = 3017,
 };
 
 // Motorsport / Racing Color Palette
@@ -190,9 +205,12 @@ struct AppConfig {
     int customAutocenter = 0;
     bool minimizeToTray = true;
     bool hotkeyEnabled = false;
+    UINT hotkeyMods = MOD_CONTROL | MOD_ALT;
+    UINT hotkeyVk = 'F';
     bool autoApplyOnConnect = false;
     bool watcherEnabled = false;
     bool watcherAutoRestore = true;
+    long long lastUpdateCheckEpoch = 0;
     std::vector<GamePreset> presets;
 };
 
@@ -208,12 +226,17 @@ struct AppState {
     HWND btnReport = nullptr;
     HWND sliderGain = nullptr;
     HWND sliderAutocenter = nullptr;
+    HWND editGainPct = nullptr;
+    HWND editAcPct = nullptr;
+    bool updatingControls = false;
     HWND btnApplyCustom = nullptr;
     HWND chkTray = nullptr;
     HWND chkHotkey = nullptr;
+    HWND btnHotkeySet = nullptr;
     HWND chkAutoApply = nullptr;
     HWND btnProfiles = nullptr;
     HWND btnClear = nullptr;
+    HWND btnCheckUpdates = nullptr;
     HWND editLog = nullptr;
     HWND tooltip = nullptr;
 
@@ -225,6 +248,15 @@ struct AppState {
     bool watchedGameRunning = false;
     std::string activeGameName;
     std::string activePillText;
+    bool updateAvailable = false;
+    bool updateCheckRunning = false;
+    bool updateDownloadRunning = false;
+    std::string latestVersion;
+    std::string latestTag;
+    std::string latestHtmlUrl;
+    std::string latestExeUrl;
+    std::string latestZipUrl;
+    std::string latestZipName;
     HDEVNOTIFY hDevNotify = nullptr;
 
     IDirectInput8A* di = nullptr;
@@ -254,6 +286,7 @@ struct AppState {
     HBRUSH brushCard = nullptr;
     HBRUSH brushLogBg = nullptr;
     HBRUSH brushComboBg = nullptr;
+    HBRUSH brushPctBg = nullptr;
 };
 
 AppState gApp;
@@ -475,9 +508,18 @@ void LoadConfig() {
     gApp.cfg.customAutocenter = std::clamp(static_cast<int>(GetPrivateProfileIntA("Settings", "CustomAutocenter", 0, f)), 0, 100);
     gApp.cfg.minimizeToTray = GetPrivateProfileIntA("Settings", "MinimizeToTray", 1, f) != 0;
     gApp.cfg.hotkeyEnabled = GetPrivateProfileIntA("Settings", "HotkeyEnabled", 0, f) != 0;
+    gApp.cfg.hotkeyMods = static_cast<UINT>(GetPrivateProfileIntA("Settings", "HotkeyMods", MOD_CONTROL | MOD_ALT, f)) & (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN);
+    gApp.cfg.hotkeyVk = static_cast<UINT>(GetPrivateProfileIntA("Settings", "HotkeyVk", 'F', f));
+    if (gApp.cfg.hotkeyVk == 0 || gApp.cfg.hotkeyVk > 0xFE) gApp.cfg.hotkeyVk = 'F';
     gApp.cfg.autoApplyOnConnect = GetPrivateProfileIntA("Settings", "AutoApplyOnConnect", 0, f) != 0;
     gApp.cfg.watcherEnabled = GetPrivateProfileIntA("Watcher", "Enabled", 0, f) != 0;
     gApp.cfg.watcherAutoRestore = GetPrivateProfileIntA("Watcher", "AutoRestore", 1, f) != 0;
+    {
+        char epochBuf[32]{};
+        GetPrivateProfileStringA("Settings", "LastUpdateCheckEpoch", "0", epochBuf, sizeof(epochBuf), f);
+        gApp.cfg.lastUpdateCheckEpoch = std::atoll(epochBuf);
+        if (gApp.cfg.lastUpdateCheckEpoch < 0) gApp.cfg.lastUpdateCheckEpoch = 0;
+    }
 
     gApp.cfg.presets.clear();
     int presetCount = static_cast<int>(GetPrivateProfileIntA("Presets", "Count", 0, f));
@@ -529,7 +571,14 @@ void SaveConfig() {
     writeInt("Settings", "CustomAutocenter", gApp.cfg.customAutocenter);
     writeInt("Settings", "MinimizeToTray", gApp.cfg.minimizeToTray ? 1 : 0);
     writeInt("Settings", "HotkeyEnabled", gApp.cfg.hotkeyEnabled ? 1 : 0);
+    writeInt("Settings", "HotkeyMods", static_cast<int>(gApp.cfg.hotkeyMods));
+    writeInt("Settings", "HotkeyVk", static_cast<int>(gApp.cfg.hotkeyVk));
     writeInt("Settings", "AutoApplyOnConnect", gApp.cfg.autoApplyOnConnect ? 1 : 0);
+    {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%lld", gApp.cfg.lastUpdateCheckEpoch);
+        WritePrivateProfileStringA("Settings", "LastUpdateCheckEpoch", buf, f);
+    }
     writeInt("Watcher", "Enabled", gApp.cfg.watcherEnabled ? 1 : 0);
     writeInt("Watcher", "AutoRestore", gApp.cfg.watcherAutoRestore ? 1 : 0);
     writeInt("Presets", "Count", static_cast<int>(gApp.cfg.presets.size()));
@@ -910,6 +959,7 @@ void RefreshDeviceList(bool logResult) {
 bool ActionRawHidApply(int gainPct, int autocenterPct, const char* headerTitle, bool fromWatcher = false) {
     std::ostringstream log;
     log << "--- " << headerTitle << " (Gain=" << gainPct << "%, Auto-Center=" << autocenterPct << "%) ---\n";
+    if (gainPct == 0 && autocenterPct > 0) log << kAutocenterGainHint << "\n";
 
     const DeviceInfo* sel = CurrentDevice();
     uint16_t filterPid = 0;
@@ -1254,6 +1304,8 @@ void ActionReportIssue() {
 // System Tray & Global Hotkey
 // -----------------------------------------------------------------------------
 
+std::string CurrentHotkeyText();
+
 void AddTrayIcon(HWND hwnd) {
     if (gApp.trayAdded) return;
     NOTIFYICONDATAA nid{};
@@ -1263,7 +1315,9 @@ void AddTrayIcon(HWND hwnd) {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAYICON;
     nid.hIcon = LoadIconA(GetModuleHandleA(nullptr), MAKEINTRESOURCEA(kAppIconId));
-    std::snprintf(nid.szTip, sizeof(nid.szTip), "TM FFB ZERO %s (Unofficial)", kAppVersion);
+    std::string tip = std::string("TM FFB ZERO ") + kAppVersion + " (Unofficial)";
+    if (gApp.cfg.hotkeyEnabled && gApp.hotkeyRegistered) tip += " - " + CurrentHotkeyText() + " toggles FFB";
+    std::snprintf(nid.szTip, sizeof(nid.szTip), "%s", tip.c_str());
     gApp.trayAdded = Shell_NotifyIconA(NIM_ADD, &nid) != FALSE;
 }
 
@@ -1288,23 +1342,484 @@ void HideToTray(HWND hwnd) {
     ShowWindow(hwnd, SW_HIDE);
 }
 
+
+std::string HotkeyKeyName(UINT vk) {
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return std::string(1, static_cast<char>(vk));
+    if (vk >= VK_F1 && vk <= VK_F24) return "F" + std::to_string(vk - VK_F1 + 1);
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return "Num " + std::to_string(vk - VK_NUMPAD0);
+    switch (vk) {
+        case VK_SPACE: return "Space";
+        case VK_RETURN: return "Enter";
+        case VK_TAB: return "Tab";
+        case VK_BACK: return "Backspace";
+        case VK_INSERT: return "Insert";
+        case VK_DELETE: return "Delete";
+        case VK_HOME: return "Home";
+        case VK_END: return "End";
+        case VK_PRIOR: return "Page Up";
+        case VK_NEXT: return "Page Down";
+        case VK_LEFT: return "Left";
+        case VK_RIGHT: return "Right";
+        case VK_UP: return "Up";
+        case VK_DOWN: return "Down";
+        case VK_MULTIPLY: return "Num *";
+        case VK_ADD: return "Num +";
+        case VK_SUBTRACT: return "Num -";
+        case VK_DIVIDE: return "Num /";
+        case VK_DECIMAL: return "Num .";
+        case VK_OEM_3: return "`";
+        case VK_OEM_MINUS: return "-";
+        case VK_OEM_PLUS: return "=";
+        case VK_OEM_4: return "[";
+        case VK_OEM_6: return "]";
+        case VK_OEM_5: return "\\";
+        case VK_OEM_1: return ";";
+        case VK_OEM_7: return "'";
+        case VK_OEM_COMMA: return ",";
+        case VK_OEM_PERIOD: return ".";
+        case VK_OEM_2: return "/";
+        default: break;
+    }
+    UINT sc = MapVirtualKeyA(vk, MAPVK_VK_TO_VSC);
+    char name[64]{};
+    if (sc && GetKeyNameTextA(static_cast<LONG>(sc << 16), name, sizeof(name)) > 0) return name;
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "VK 0x%02X", static_cast<unsigned>(vk));
+    return buf;
+}
+
+std::string FormatHotkey(UINT mods, UINT vk) {
+    std::string s;
+    if (mods & MOD_CONTROL) s += "Ctrl+";
+    if (mods & MOD_ALT) s += "Alt+";
+    if (mods & MOD_SHIFT) s += "Shift+";
+    if (mods & MOD_WIN) s += "Win+";
+    s += HotkeyKeyName(vk);
+    return s;
+}
+
+std::string CurrentHotkeyText() {
+    return FormatHotkey(gApp.cfg.hotkeyMods, gApp.cfg.hotkeyVk);
+}
+
+void UpdateHotkeyCheckboxLabel() {
+    if (!gApp.chkHotkey) return;
+    std::string t = "Hotkey (" + CurrentHotkeyText() + ")";
+    SetWindowTextA(gApp.chkHotkey, t.c_str());
+    InvalidateRect(gApp.chkHotkey, nullptr, FALSE);
+}
+
 void ApplyHotkeySetting(HWND hwnd, bool logChange) {
     if (gApp.hotkeyRegistered) {
         UnregisterHotKey(hwnd, kHotkeyToggleId);
         gApp.hotkeyRegistered = false;
     }
     if (gApp.cfg.hotkeyEnabled) {
-        if (RegisterHotKey(hwnd, kHotkeyToggleId, MOD_CONTROL | MOD_ALT, 'F')) {
+        if (RegisterHotKey(hwnd, kHotkeyToggleId, gApp.cfg.hotkeyMods | MOD_NOREPEAT, gApp.cfg.hotkeyVk)) {
             gApp.hotkeyRegistered = true;
-            if (logChange) AppendLog("Global hotkey registered: Ctrl+Alt+F toggles FFB (0% / Restore).");
+            if (logChange) AppendLog("Global hotkey registered: " + CurrentHotkeyText() + " toggles FFB (0% / Restore).");
         } else {
             gApp.cfg.hotkeyEnabled = false;
             if (gApp.chkHotkey) InvalidateRect(gApp.chkHotkey, nullptr, FALSE);
-            if (logChange) AppendLog("[!] Could not register Ctrl+Alt+F hotkey (may be used by another app).");
+            if (logChange) AppendLog("[!] Could not register " + CurrentHotkeyText() + " hotkey (may be used by another app).");
         }
     } else if (logChange) {
-        AppendLog("Global hotkey Ctrl+Alt+F disabled.");
+        AppendLog("Global hotkey " + CurrentHotkeyText() + " disabled.");
     }
+}
+
+
+
+// -----------------------------------------------------------------------------
+// Editable percentage text boxes synced with sliders (two-way)
+// -----------------------------------------------------------------------------
+
+void SetPctEditText(HWND edit, int v) {
+    if (!edit) return;
+    char buf[8];
+    std::snprintf(buf, sizeof(buf), "%d", std::clamp(v, 0, 100));
+    SetWindowTextA(edit, buf);
+}
+
+// Returns false if the text is empty / not a number.
+bool ReadPctEditText(HWND edit, int& out) {
+    char buf[16]{};
+    GetWindowTextA(edit, buf, sizeof(buf));
+    std::string t = TrimAscii(buf);
+    if (t.empty()) return false;
+    for (char c : t) if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+    out = std::atoi(t.c_str());
+    return true;
+}
+
+HWND CreatePctEdit(HWND parent, int id, int x, int y, int w, int h, int initial) {
+    HWND e = CreateWindowExA(
+        0, "EDIT", "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
+        x, y, w, h, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+        GetModuleHandleA(nullptr), nullptr);
+    SendMessageA(e, WM_SETFONT, reinterpret_cast<WPARAM>(gApp.fontUiBold), TRUE);
+    SendMessageA(e, EM_LIMITTEXT, 3, 0);
+    SetPctEditText(e, initial);
+    return e;
+}
+
+// -----------------------------------------------------------------------------
+// GitHub Update Checker & Self-Updater (WinHTTP, built-in Windows DLL only)
+// -----------------------------------------------------------------------------
+
+long long NowEpochSec() {
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER u{};
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    return static_cast<long long>(u.QuadPart / 10000000ULL) - 11644473600LL;
+}
+
+std::string GetTempDirA() {
+    char buf[MAX_PATH]{};
+    DWORD n = GetTempPathA(MAX_PATH, buf);
+    std::string t = (n > 0 && n < MAX_PATH) ? std::string(buf, n) : "C:\\Windows\\Temp\\";
+    if (!t.empty() && t.back() != '\\') t += '\\';
+    return t;
+}
+
+std::string CurrentExePath() {
+    char buf[MAX_PATH * 2]{};
+    DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH * 2);
+    return (n > 0) ? std::string(buf, n) : std::string();
+}
+
+DWORD WINAPI UpdateCheckThreadProc(LPVOID param) {
+    bool manual = param != nullptr;
+    auto* cr = new tmupdate::CheckResult(tmupdate::CheckLatestRelease());
+    if (!gApp.hwnd || !PostMessageA(gApp.hwnd, WM_UPDATE_CHECK_DONE, manual ? 1 : 0, reinterpret_cast<LPARAM>(cr))) {
+        delete cr;
+    }
+    return 0;
+}
+
+void StartUpdateCheck(bool manual) {
+    if (gApp.updateCheckRunning || gApp.updateDownloadRunning) {
+        if (manual) AppendLog("Update check or download already in progress, please wait...");
+        return;
+    }
+    gApp.updateCheckRunning = true;
+    if (manual) {
+        AppendLog("Checking GitHub Releases (1immortal/tm-ffb-zero) for updates...");
+        if (gApp.btnCheckUpdates) SetWindowTextA(gApp.btnCheckUpdates, "CHECKING...");
+    }
+    HANDLE h = CreateThread(nullptr, 0, UpdateCheckThreadProc, manual ? reinterpret_cast<LPVOID>(1) : nullptr, 0, nullptr);
+    if (h) {
+        CloseHandle(h);
+    } else {
+        gApp.updateCheckRunning = false;
+        if (gApp.btnCheckUpdates) SetWindowTextA(gApp.btnCheckUpdates, "CHECK UPDATES");
+    }
+}
+
+void MaybeAutoUpdateCheck(const char* why) {
+    long long now = NowEpochSec();
+    if (gApp.cfg.lastUpdateCheckEpoch > 0 && now - gApp.cfg.lastUpdateCheckEpoch < kUpdateCheckIntervalSec) return;
+    if (gApp.updateCheckRunning || gApp.updateDownloadRunning) return;
+    AppendLog(std::string("Automatic daily update check (") + why + ")...");
+    StartUpdateCheck(false);
+}
+
+void UpdateCheckButtonLabel() {
+    if (!gApp.btnCheckUpdates) return;
+    if (gApp.updateDownloadRunning) SetWindowTextA(gApp.btnCheckUpdates, "DOWNLOADING...");
+    else if (gApp.updateAvailable) SetWindowTextA(gApp.btnCheckUpdates, ("UPDATE v" + gApp.latestVersion).c_str());
+    else SetWindowTextA(gApp.btnCheckUpdates, "CHECK UPDATES");
+    InvalidateRect(gApp.btnCheckUpdates, nullptr, FALSE);
+}
+
+void ShowTrayUpdateBalloon(const std::string& ver) {
+    if (!gApp.trayAdded) return;
+    NOTIFYICONDATAA nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = gApp.hwnd;
+    nid.uID = kTrayIconId;
+    nid.uFlags = NIF_INFO;
+    std::string title = "TM FFB ZERO update available";
+    std::string text = "Version v" + ver + " is available on GitHub. Open TM FFB ZERO and click UPDATE v" + ver + " to install it.";
+    std::snprintf(nid.szInfoTitle, sizeof(nid.szInfoTitle), "%s", title.c_str());
+    std::snprintf(nid.szInfo, sizeof(nid.szInfo), "%s", text.c_str());
+    nid.dwInfoFlags = NIIF_INFO;
+    Shell_NotifyIconA(NIM_MODIFY, &nid);
+}
+
+void OfferOpenReleasesPage(HWND owner, const std::string& msg) {
+    std::string m = msg + "\n\nOpen the GitHub Releases page in your browser instead?";
+    if (MessageBoxA(owner, m.c_str(), "TM FFB ZERO - Update", MB_YESNO | MB_ICONWARNING) == IDYES) {
+        std::string url = gApp.latestHtmlUrl.empty() ? "https://github.com/1immortal/tm-ffb-zero/releases"
+                                                     : gApp.latestHtmlUrl;
+        ShellExecuteA(owner, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+}
+
+bool VerifyDownloadedExe(const std::string& path, std::string& why) {
+    HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { why = "downloaded file not found"; return false; }
+    LARGE_INTEGER sz{};
+    GetFileSizeEx(h, &sz);
+    char mz[2]{};
+    DWORD rd = 0;
+    ReadFile(h, mz, 2, &rd, nullptr);
+    CloseHandle(h);
+    if (rd != 2 || mz[0] != 'M' || mz[1] != 'Z') { why = "downloaded file is not a Windows executable (missing MZ header)"; return false; }
+    if (sz.QuadPart < 100 * 1024) { why = "downloaded file is too small (" + std::to_string(sz.QuadPart) + " bytes)"; return false; }
+    return true;
+}
+
+bool RunHiddenAndWait(const std::string& cmd, DWORD timeoutMs, DWORD& exitCode) {
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    std::vector<char> buf(cmd.begin(), cmd.end());
+    buf.push_back('\0');
+    if (!CreateProcessA(nullptr, buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return false;
+    DWORD w = WaitForSingleObject(pi.hProcess, timeoutMs);
+    exitCode = 1;
+    if (w == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &exitCode);
+    else TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return w == WAIT_OBJECT_0;
+}
+
+struct DownloadJob {
+    std::string exeUrl;
+    std::string zipUrl;
+};
+
+struct DownloadResult {
+    bool ok = false;
+    std::string newExePath;
+    std::string error;
+};
+
+DWORD WINAPI UpdateDownloadThreadProc(LPVOID param) {
+    auto* job = static_cast<DownloadJob*>(param);
+    auto* res = new DownloadResult();
+    std::string tmp = GetTempDirA();
+    std::string target = tmp + "TM-FFB-Zero-update.exe";
+    DeleteFileA(target.c_str());
+
+    auto tryDirect = [&](const std::string& url) -> bool {
+        if (url.empty()) return false;
+        tmupdate::HttpResult hr = tmupdate::HttpGet(url, target);
+        std::string why;
+        if (hr.ok && VerifyDownloadedExe(target, why)) return true;
+        if (!hr.ok) {
+            res->error = hr.status ? ("download failed: HTTP " + std::to_string(hr.status))
+                                   : ("download failed: WinHTTP error " + std::to_string(hr.winErr));
+        } else {
+            res->error = why;
+        }
+        DeleteFileA(target.c_str());
+        return false;
+    };
+
+    bool got = tryDirect(job->exeUrl);
+    if (!got && !job->zipUrl.empty()) {
+        std::string zip = tmp + "TM-FFB-Zero-update.zip";
+        std::string dir = tmp + "TM-FFB-Zero-update-extract";
+        DeleteFileA(zip.c_str());
+        tmupdate::HttpResult hr = tmupdate::HttpGet(job->zipUrl, zip);
+        if (hr.ok) {
+            DWORD code = 1;
+            std::string tar = "tar.exe -xf \"" + zip + "\" -C \"" + dir + "\"";
+            CreateDirectoryA(dir.c_str(), nullptr);
+            bool extracted = RunHiddenAndWait(tar, 60000, code) && code == 0;
+            std::string cand = dir + "\\TM-FFB-Zero.exe";
+            std::string why;
+            if (!extracted || !VerifyDownloadedExe(cand, why)) {
+                std::string ps = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"Expand-Archive -LiteralPath '" +
+                                 zip + "' -DestinationPath '" + dir + "' -Force\"";
+                extracted = RunHiddenAndWait(ps, 120000, code) && code == 0;
+            }
+            if (extracted && VerifyDownloadedExe(cand, why)) {
+                DeleteFileA(target.c_str());
+                got = CopyFileA(cand.c_str(), target.c_str(), FALSE) != FALSE;
+                if (!got) res->error = "could not copy extracted TM-FFB-Zero.exe: " + FormatWinErr(GetLastError());
+            } else {
+                res->error = "could not extract TM-FFB-Zero.exe from the release zip" + (why.empty() ? std::string() : (" (" + why + ")"));
+            }
+            DeleteFileA((dir + "\\TM-FFB-Zero.exe").c_str());
+            DeleteFileA((dir + "\\README.md").c_str());
+            RemoveDirectoryA(dir.c_str());
+        } else {
+            res->error = hr.status ? ("zip download failed: HTTP " + std::to_string(hr.status))
+                                   : ("zip download failed: WinHTTP error " + std::to_string(hr.winErr));
+        }
+        DeleteFileA(zip.c_str());
+    }
+    if (got) {
+        res->ok = true;
+        res->newExePath = target;
+    } else if (res->error.empty()) {
+        res->error = "no downloadable TM-FFB-Zero.exe or win64 .zip asset found in the latest release";
+    }
+    delete job;
+    if (!gApp.hwnd || !PostMessageA(gApp.hwnd, WM_UPDATE_DOWNLOAD_DONE, 0, reinterpret_cast<LPARAM>(res))) delete res;
+    return 0;
+}
+
+bool WriteUpdaterScript(const std::string& newExe, const std::string& curExe, std::string& scriptPath, std::string& err) {
+    scriptPath = GetTempDirA() + "tm-ffb-zero-apply-update.cmd";
+    std::string body =
+        "@echo off\r\n"
+        "setlocal\r\n"
+        "set \"SRC=" + newExe + "\"\r\n"
+        "set \"DST=" + curExe + "\"\r\n"
+        "set \"PID=" + std::to_string(GetCurrentProcessId()) + "\"\r\n"
+        "set /a WAITED=0\r\n"
+        ":waitloop\r\n"
+        "tasklist /FI \"PID eq %PID%\" 2>NUL | find \"%PID%\" >NUL\r\n"
+        "if errorlevel 1 goto replace\r\n"
+        "set /a WAITED+=1\r\n"
+        "if %WAITED% GEQ 60 goto replace\r\n"
+        "ping -n 2 127.0.0.1 >NUL\r\n"
+        "goto waitloop\r\n"
+        ":replace\r\n"
+        "set /a TRIES=0\r\n"
+        ":moveloop\r\n"
+        "move /y \"%SRC%\" \"%DST%\" >NUL 2>&1\r\n"
+        "if not errorlevel 1 goto launch\r\n"
+        "set /a TRIES+=1\r\n"
+        "if %TRIES% GEQ 30 goto failed\r\n"
+        "ping -n 2 127.0.0.1 >NUL\r\n"
+        "goto moveloop\r\n"
+        ":launch\r\n"
+        "start \"\" \"%DST%\"\r\n"
+        "goto done\r\n"
+        ":failed\r\n"
+        "start \"\" \"%DST%\"\r\n"
+        ":done\r\n"
+        "endlocal\r\n"
+        "del \"%~f0\"\r\n";
+    HANDLE h = CreateFileA(scriptPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { err = "cannot write updater script: " + FormatWinErr(GetLastError()); return false; }
+    DWORD wr = 0;
+    BOOL ok = WriteFile(h, body.data(), static_cast<DWORD>(body.size()), &wr, nullptr);
+    CloseHandle(h);
+    if (!ok || wr != body.size()) { err = "cannot write updater script"; return false; }
+    return true;
+}
+
+bool CanWriteFile(const std::string& path) {
+    HANDLE h = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(h);
+    return true;
+}
+
+void StartUpdateDownload(HWND owner) {
+    if (gApp.updateDownloadRunning) return;
+    std::string cur = CurrentExePath();
+    if (cur.empty() || !CanWriteFile(cur)) {
+        AppendLog("[!] Update: the current TM-FFB-Zero.exe location is not writable (" + cur + ").");
+        OfferOpenReleasesPage(owner, "TM FFB ZERO cannot replace its own executable because the folder is not writable.\n"
+                                     "You can install the update manually (or reinstall with the Setup installer into your user Programs folder).");
+        return;
+    }
+    if (gApp.latestExeUrl.empty() && gApp.latestZipUrl.empty()) {
+        AppendLog("[!] Update: the latest release has no TM-FFB-Zero.exe or portable zip asset.");
+        OfferOpenReleasesPage(owner, "The latest GitHub release does not contain a downloadable TM-FFB-Zero.exe.");
+        return;
+    }
+    auto* job = new DownloadJob{gApp.latestExeUrl, gApp.latestZipUrl};
+    gApp.updateDownloadRunning = true;
+    UpdateCheckButtonLabel();
+    AppendLog("Downloading TM FFB ZERO v" + gApp.latestVersion + " from GitHub (" +
+              std::string(gApp.latestExeUrl.empty() ? gApp.latestZipName : "TM-FFB-Zero.exe") + ")...");
+    HANDLE h = CreateThread(nullptr, 0, UpdateDownloadThreadProc, job, 0, nullptr);
+    if (h) CloseHandle(h);
+    else { delete job; gApp.updateDownloadRunning = false; UpdateCheckButtonLabel(); }
+}
+
+void HandleUpdateCheckDone(HWND hwnd, bool manual, tmupdate::CheckResult* cr) {
+    gApp.updateCheckRunning = false;
+    if (!cr) return;
+    tmupdate::CheckResult r = *cr;
+    delete cr;
+    if (!r.ok) {
+        AppendLog("[!] Update check failed: " + r.error);
+        UpdateCheckButtonLabel();
+        if (manual) OfferOpenReleasesPage(hwnd, "Could not check for updates.\n" + r.error);
+        return;
+    }
+    gApp.cfg.lastUpdateCheckEpoch = NowEpochSec();
+    SaveConfig();
+    gApp.latestTag = r.rel.tag;
+    gApp.latestVersion = r.rel.version;
+    gApp.latestHtmlUrl = r.rel.htmlUrl;
+    gApp.latestExeUrl = r.rel.exeUrl;
+    gApp.latestZipUrl = r.rel.zipUrl;
+    gApp.latestZipName = r.rel.zipName;
+
+    int cmp = tmupdate::CompareVersions(r.rel.version, kAppVersion);
+    bool newer = cmp > 0;
+    bool wasAvailable = gApp.updateAvailable;
+    gApp.updateAvailable = newer;
+    UpdateCheckButtonLabel();
+
+    if (newer) {
+        AppendLog("Update available: TM FFB ZERO v" + r.rel.version + " (you have " + std::string(kAppVersion) +
+                  "). Click UPDATE v" + r.rel.version + " to download and install it.");
+        if (manual) {
+            std::string m = "A new version of TM FFB ZERO is available!\n\nCurrent version: " + std::string(kAppVersion) +
+                            "\nLatest version:  v" + r.rel.version +
+                            "\n\nDownload and install v" + r.rel.version +
+                            " from GitHub now? The app will restart automatically and keep your saved settings/presets.";
+            if (MessageBoxA(hwnd, m.c_str(), "TM FFB ZERO - Update Available", MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+                StartUpdateDownload(hwnd);
+            }
+        } else if (!wasAvailable && !IsWindowVisible(hwnd)) {
+            ShowTrayUpdateBalloon(r.rel.version);
+        }
+    } else {
+        AppendLog("TM FFB ZERO " + std::string(kAppVersion) + " is up to date (latest GitHub release: " + r.rel.tag + ").");
+        if (manual) {
+            std::string m = "You are already on the latest version (" + std::string(kAppVersion) + ").";
+            if (cmp < 0) m += "\n\n(The latest published GitHub release is " + r.rel.tag + ".)";
+            MessageBoxA(hwnd, m.c_str(), "TM FFB ZERO - Check Updates", MB_OK | MB_ICONINFORMATION);
+        }
+    }
+}
+
+void HandleUpdateDownloadDone(HWND hwnd, DownloadResult* res) {
+    gApp.updateDownloadRunning = false;
+    UpdateCheckButtonLabel();
+    if (!res) return;
+    DownloadResult r = *res;
+    delete res;
+    if (!r.ok) {
+        AppendLog("[!] Update download failed: " + r.error);
+        OfferOpenReleasesPage(hwnd, "The update could not be downloaded.\n" + r.error);
+        return;
+    }
+    std::string cur = CurrentExePath();
+    std::string script, err;
+    if (!WriteUpdaterScript(r.newExePath, cur, script, err)) {
+        AppendLog("[!] " + err);
+        OfferOpenReleasesPage(hwnd, err);
+        return;
+    }
+    SaveConfig();
+    HINSTANCE hi = ShellExecuteA(nullptr, "open", script.c_str(), nullptr, GetTempDirA().c_str(), SW_HIDE);
+    if (reinterpret_cast<INT_PTR>(hi) <= 32) {
+        AppendLog("[!] Could not launch the updater script: " + script);
+        OfferOpenReleasesPage(hwnd, "The updater script could not be started.");
+        return;
+    }
+    AppendLog("Update v" + gApp.latestVersion + " downloaded and verified. Restarting TM FFB ZERO to apply it...");
+    PostMessageA(hwnd, WM_CLOSE, 0, 0);
 }
 
 // -----------------------------------------------------------------------------
@@ -1324,6 +1839,23 @@ void ApplyGamePreset(const GamePreset& gp, const char* triggerPrefix, bool fromW
         }
         if (sel) ActionDirectInputOneShot(fromWatcher);
     }
+}
+
+bool IsProcessRunning(const std::string& exeName) {
+    if (exeName.empty()) return false;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    std::string target = ToLowerAscii(exeName);
+    PROCESSENTRY32 pe{};
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    if (Process32First(snap, &pe)) {
+        do {
+            if (ToLowerAscii(pe.szExeFile) == target) { found = true; break; }
+        } while (Process32Next(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
 }
 
 int FindRunningWatchedPresetIndex() {
@@ -1502,6 +2034,16 @@ void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
         border = hovered ? kColAmber : kColBtnBorder;
         hasLeftAccent = true;
         accentCol = kColAmber;
+    } else if (id == IDC_BTN_CHECK_UPDATES && gApp.updateAvailable) {
+        bg = pressed ? RGB(70, 48, 0) : (hovered ? RGB(96, 66, 0) : RGB(64, 44, 0));
+        border = kColAmber;
+        textCol = kColAmber;
+        font = gApp.fontSmall;
+    } else if (id == IDC_BTN_CHECK_UPDATES) {
+        bg = pressed ? kColBg : (hovered ? kColBtnBg : kColCard);
+        border = hovered ? kColBtnBorder : kColCardBorder;
+        textCol = kColTextSilver;
+        font = gApp.fontSmall;
     } else if (id == IDC_BTN_CLEAR) {
         bg = pressed ? kColBg : (hovered ? kColBtnBg : kColCard);
         border = hovered ? kColBtnBorder : kColCardBorder;
@@ -1789,16 +2331,13 @@ void PaintMainWindow(HWND hwnd, HDC hdcScreen) {
         DrawTextA(hdc, "FFB Gain", -1, &lbl1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         DrawTextA(hdc, "Auto-Center", -1, &lbl2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-        char gBuf[16], aBuf[16];
-        std::snprintf(gBuf, sizeof(gBuf), "%d%%", gApp.cfg.customGain);
-        std::snprintf(aBuf, sizeof(aBuf), "%d%%", gApp.cfg.customAutocenter);
         SelectObject(hdc, gApp.fontUiBold);
         SetTextColor(hdc, kColCyan);
-        int valX = pad + cardW - S(196);
-        RECT v1{valX, S(380), valX + S(44), S(404)};
-        RECT v2{valX, S(408), valX + S(44), S(432)};
-        DrawTextA(hdc, gBuf, -1, &v1, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        DrawTextA(hdc, aBuf, -1, &v2, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        int pctX = pad + cardW - S(196) + S(38);
+        RECT v1{pctX, S(380), pctX + S(14), S(404)};
+        RECT v2{pctX, S(408), pctX + S(14), S(432)};
+        DrawTextA(hdc, "%", -1, &v1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextA(hdc, "%", -1, &v2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
 
     // Card 4: Automation, Tray & Profiles
@@ -1855,6 +2394,7 @@ void CreateFontsAndBrushes() {
     gApp.brushCard    = CreateSolidBrush(kColCard);
     gApp.brushLogBg   = CreateSolidBrush(kColLogBg);
     gApp.brushComboBg = CreateSolidBrush(kColLogBg);
+    gApp.brushPctBg   = CreateSolidBrush(RGB(14, 17, 23));
 }
 
 void DestroyFontsAndBrushes() {
@@ -1938,15 +2478,22 @@ void CreateTooltips(HWND hwnd) {
         "Custom global Force Feedback gain (0% to 100%) sent via Raw HID Report 0x60. "
         "Lets you go below the official Thrustmaster 20% minimum (e.g. 5% or 10%).");
     AddTooltip(gApp.sliderAutocenter,
-        "Custom auto-center spring strength (0% to 100%) sent via Raw HID Report 0x60.");
+        "Custom auto-center spring strength (0% to 100%) sent via Raw HID Report 0x60. Note: Thrustmaster firmware multiplies Auto-Center by Global Gain, so FFB Gain > 0% is required to feel Auto-Center.");
+    AddTooltip(gApp.editGainPct,
+        "Type an exact FFB Gain percentage (0 to 100). It stays in sync with the FFB Gain slider; click APPLY CUSTOM to send it.");
+    AddTooltip(gApp.editAcPct,
+        "Type an exact Auto-Center percentage (0 to 100). It stays in sync with the Auto-Center slider; click APPLY CUSTOM to send it.");
     AddTooltip(gApp.btnApplyCustom,
         "Sends the FFB Gain and Auto-Center slider values to your Thrustmaster wheel via Raw HID (0x60) "
         "and saves them to config.");
     AddTooltip(gApp.chkTray,
         "When enabled, minimizing TM FFB ZERO hides it to the Windows system tray. "
         "Double-click the tray icon to restore, or right-click to toggle FFB / Exit.");
+    AddTooltip(gApp.btnHotkeySet,
+        "Opens the Set Global Hotkey dialog: press any key combination (Ctrl/Alt/Shift + a key, or F1-F12 alone) "
+        "to choose your own FFB toggle hotkey.");
     AddTooltip(gApp.chkHotkey,
-        "Registers global hotkey Ctrl+Alt+F to toggle between 0% FFB and Restored 100% FFB mid-game "
+        "Registers the global hotkey (default Ctrl+Alt+F, change it with the CHANGE... button) to toggle between 0% FFB and Restored 100% FFB mid-game "
         "without alt-tabbing.");
     AddTooltip(gApp.chkAutoApply,
         "Automatically applies 0% (or your Custom slider values if >0%) on app startup and whenever "
@@ -1955,6 +2502,10 @@ void CreateTooltips(HWND hwnd) {
         "Configure per-game auto-profiles: watch for specific game .exe processes every 2 seconds "
         "to automatically kill FFB on launch and restore FFB when the game exits.");
     AddTooltip(gApp.btnClear, "Clears the telemetry log.");
+    AddTooltip(gApp.btnCheckUpdates,
+        "Checks GitHub Releases for 1immortal/tm-ffb-zero and can download & install updates automatically. "
+        "TM FFB ZERO also checks silently once a day in the background and highlights this button when a newer "
+        "version is available. Your saved settings and game presets are kept after updating.");
 }
 
 // -----------------------------------------------------------------------------
@@ -1974,6 +2525,9 @@ struct ProfilesDlgState {
     HWND btnBrowse = nullptr;
     HWND sliderGain = nullptr;
     HWND sliderAc = nullptr;
+    HWND editGainBox = nullptr;
+    HWND editAcBox = nullptr;
+    bool updatingControls = false;
     HWND comboMode = nullptr;
     HWND btnSave = nullptr;
     HWND btnTest = nullptr;
@@ -2031,6 +2585,10 @@ void LoadPresetIntoEditor(int idx) {
     gProfDlg.editAc = gp.autocenterPct;
     SendMessageA(gProfDlg.sliderGain, TBM_SETPOS, TRUE, gp.gainPct);
     SendMessageA(gProfDlg.sliderAc, TBM_SETPOS, TRUE, gp.autocenterPct);
+    gProfDlg.updatingControls = true;
+    SetPctEditText(gProfDlg.editGainBox, gp.gainPct);
+    SetPctEditText(gProfDlg.editAcBox, gp.autocenterPct);
+    gProfDlg.updatingControls = false;
     SendMessageA(gProfDlg.comboMode, CB_SETCURSEL, static_cast<WPARAM>(gp.mode), 0);
     InvalidateRect(gProfDlg.hwnd, nullptr, FALSE);
 }
@@ -2144,7 +2702,7 @@ LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             // Sliders row (side-by-side: Gain on left, Auto-Center on right)
             int halfW = (innerW - S(16)) / 2;
-            int slW = halfW - S(124);
+            int slW = halfW - S(132);
             gProfDlg.sliderGain = CreateWindowExA(
                 0, TRACKBAR_CLASSA, "",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
@@ -2158,11 +2716,14 @@ LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             gProfDlg.sliderAc = CreateWindowExA(
                 0, TRACKBAR_CLASSA, "",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
-                rightX + S(82), S(356), slW - S(8), S(24),
+                rightX + S(82), S(356), slW, S(24),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROF_SLIDER_AC)),
                 GetModuleHandleA(nullptr), nullptr);
             SendMessageA(gProfDlg.sliderAc, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
             SendMessageA(gProfDlg.sliderAc, TBM_SETPOS, TRUE, 0);
+
+            gProfDlg.editGainBox = CreatePctEdit(hwnd, IDC_PROF_EDIT_GAIN, innerX + halfW - S(54), S(356), S(38), S(23), gProfDlg.editGain);
+            gProfDlg.editAcBox = CreatePctEdit(hwnd, IDC_PROF_EDIT_AC, innerX + innerW - S(54), S(356), S(38), S(23), gProfDlg.editAc);
 
             // Mode dropdown + Action buttons row
             int modeW = S(168);
@@ -2206,10 +2767,12 @@ LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 AddDialogTooltip(gProfDlg.tooltip, gProfDlg.chkRestore, "Automatically restores normal 100% FFB when all watched games exit.");
                 AddDialogTooltip(gProfDlg.tooltip, gProfDlg.btnScanSteam, "Scans all Steam library folders across drives (from Registry + libraryfolders.vdf) for 50+ popular driving/racing/parking games.");
                 AddDialogTooltip(gProfDlg.tooltip, gProfDlg.btnScanFolder, "Pick any custom games folder to scan (up to depth 3) for driving games and auto-add presets.");
+                AddDialogTooltip(gProfDlg.tooltip, gProfDlg.editGainBox, "Type an exact per-game FFB Gain percentage (0 to 100). Stays in sync with the FFB Gain slider.");
+                AddDialogTooltip(gProfDlg.tooltip, gProfDlg.editAcBox, "Type an exact per-game Auto-Center percentage (0 to 100). Stays in sync with the Auto-Center slider.");
                 AddDialogTooltip(gProfDlg.tooltip, gProfDlg.sliderGain, "Per-game FFB Gain (0% to 100%) applied when this game launches.");
-                AddDialogTooltip(gProfDlg.tooltip, gProfDlg.sliderAc, "Per-game Auto-Center spring strength (0% to 100%) applied when this game launches.");
+                AddDialogTooltip(gProfDlg.tooltip, gProfDlg.sliderAc, "Per-game Auto-Center spring strength (0% to 100%) applied when this game launches. Note: Thrustmaster firmware multiplies Auto-Center by Global Gain, so FFB Gain > 0% is required to feel Auto-Center.");
                 AddDialogTooltip(gProfDlg.tooltip, gProfDlg.comboMode, "Raw HID (0x60) sets firmware gain/autocenter without locking DirectInput (falls back to DirectInput on unsupported PIDs).");
-                AddDialogTooltip(gProfDlg.tooltip, gProfDlg.btnSave, "Saves changes to the selected preset (matching by .exe) or adds a new preset.");
+                AddDialogTooltip(gProfDlg.tooltip, gProfDlg.btnSave, "Saves changes to the selected preset (matching by .exe) or adds a new preset. If that game is currently running, the preset is applied live to the wheel immediately.");
                 AddDialogTooltip(gProfDlg.tooltip, gProfDlg.btnTest, "Immediately applies this preset's Gain, Auto-Center, and Mode to your connected Thrustmaster wheel.");
                 AddDialogTooltip(gProfDlg.tooltip, gProfDlg.btnRemove, "Removes the selected game preset from the list.");
             }
@@ -2266,15 +2829,12 @@ LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DrawTextA(hdc, "Auto-Center", -1, &la, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             DrawTextA(hdc, "Mode", -1, &lm, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-            char gBuf[16], aBuf[16];
-            std::snprintf(gBuf, sizeof(gBuf), "%d%%", gProfDlg.editGain);
-            std::snprintf(aBuf, sizeof(aBuf), "%d%%", gProfDlg.editAc);
             SelectObject(hdc, gApp.fontUiBold);
             SetTextColor(hdc, kColCyan);
-            RECT vg{innerX + halfW - S(46), S(356), innerX + halfW, S(380)};
-            RECT va{innerX + innerW - S(46), S(356), innerX + innerW, S(380)};
-            DrawTextA(hdc, gBuf, -1, &vg, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-            DrawTextA(hdc, aBuf, -1, &va, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            RECT vg{innerX + halfW - S(14), S(356), innerX + halfW, S(380)};
+            RECT va{innerX + innerW - S(14), S(356), innerX + innerW, S(380)};
+            DrawTextA(hdc, "%", -1, &vg, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            DrawTextA(hdc, "%", -1, &va, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
             // Status banner at bottom
             RECT sb{pad, H - S(34), pad + cardW, H - S(10)};
@@ -2297,6 +2857,12 @@ LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CTLCOLORLISTBOX:
         case WM_CTLCOLOREDIT: {
             HDC hdc = reinterpret_cast<HDC>(wp);
+            HWND ctrl = reinterpret_cast<HWND>(lp);
+            if (ctrl == gProfDlg.editGainBox || ctrl == gProfDlg.editAcBox) {
+                SetTextColor(hdc, kColCyan);
+                SetBkColor(hdc, RGB(14, 17, 23));
+                return reinterpret_cast<LRESULT>(gApp.brushPctBg);
+            }
             SetTextColor(hdc, kColTextPrimary);
             SetBkColor(hdc, kColLogBg);
             return reinterpret_cast<LRESULT>(gApp.brushLogBg);
@@ -2315,11 +2881,17 @@ LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HWND ctrl = reinterpret_cast<HWND>(lp);
             if (ctrl == gProfDlg.sliderGain) {
                 gProfDlg.editGain = static_cast<int>(SendMessageA(gProfDlg.sliderGain, TBM_GETPOS, 0, 0));
+                gProfDlg.updatingControls = true;
+                SetPctEditText(gProfDlg.editGainBox, gProfDlg.editGain);
+                gProfDlg.updatingControls = false;
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
             if (ctrl == gProfDlg.sliderAc) {
                 gProfDlg.editAc = static_cast<int>(SendMessageA(gProfDlg.sliderAc, TBM_GETPOS, 0, 0));
+                gProfDlg.updatingControls = true;
+                SetPctEditText(gProfDlg.editAcBox, gProfDlg.editAc);
+                gProfDlg.updatingControls = false;
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
@@ -2329,6 +2901,30 @@ LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_COMMAND: {
             int id = LOWORD(wp);
             int code = HIWORD(wp);
+            if ((id == IDC_PROF_EDIT_GAIN || id == IDC_PROF_EDIT_AC) && !gProfDlg.updatingControls) {
+                bool isGain = (id == IDC_PROF_EDIT_GAIN);
+                HWND edit = isGain ? gProfDlg.editGainBox : gProfDlg.editAcBox;
+                HWND slider = isGain ? gProfDlg.sliderGain : gProfDlg.sliderAc;
+                int& val = isGain ? gProfDlg.editGain : gProfDlg.editAc;
+                if (code == EN_CHANGE) {
+                    int v = 0;
+                    if (ReadPctEditText(edit, v)) {
+                        int c = std::clamp(v, 0, 100);
+                        val = c;
+                        gProfDlg.updatingControls = true;
+                        SendMessageA(slider, TBM_SETPOS, TRUE, c);
+                        if (c != v) SetPctEditText(edit, c);
+                        gProfDlg.updatingControls = false;
+                    }
+                    return 0;
+                }
+                if (code == EN_KILLFOCUS) {
+                    gProfDlg.updatingControls = true;
+                    SetPctEditText(edit, val);
+                    gProfDlg.updatingControls = false;
+                    return 0;
+                }
+            }
             if (id == IDC_PROF_LIST && code == LBN_SELCHANGE) {
                 int sel = static_cast<int>(SendMessageA(gProfDlg.list, LB_GETCURSEL, 0, 0));
                 if (sel >= 0) LoadPresetIntoEditor(sel);
@@ -2425,6 +3021,18 @@ LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             gProfDlg.statusBanner = "Added preset: " + gp.name + " (" + gp.exe + ").";
                         }
                         SaveConfig();
+                        if (IsProcessRunning(gp.exe)) {
+                            ApplyGamePreset(gp, "LIVE PRESET UPDATE", false);
+                            gApp.watchedGameRunning = true;
+                            gApp.activeGameName = gp.name;
+                            AppendLog("Live preset update: " + gp.name + " is running - applied FFB " +
+                                      std::to_string(gp.gainPct) + "%, Auto-Center " + std::to_string(gp.autocenterPct) + "%.");
+                            gProfDlg.statusBanner = "Saved preset: " + gp.name + " - applied LIVE to the running game (FFB " +
+                                                    std::to_string(gp.gainPct) + "%, AC " + std::to_string(gp.autocenterPct) + "%).";
+                            if (!gApp.cfg.watcherEnabled) {
+                                gProfDlg.statusBanner += " Enable Game Watcher to auto-restore on exit.";
+                            }
+                        }
                         InvalidateRect(hwnd, nullptr, FALSE);
                         break;
                     }
@@ -2476,6 +3084,263 @@ LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
     }
     return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+
+// -----------------------------------------------------------------------------
+// Set Global Hotkey dialog (dark motorsport theme)
+// -----------------------------------------------------------------------------
+
+enum HotkeyDlgId : int {
+    IDC_HK_RESET  = 4001,
+    IDC_HK_SAVE   = 4002,
+    IDC_HK_CANCEL = 4003,
+};
+
+struct HotkeyDlgState {
+    HWND hwnd = nullptr;
+    HWND btnReset = nullptr;
+    HWND btnSave = nullptr;
+    HWND btnCancel = nullptr;
+    UINT mods = MOD_CONTROL | MOD_ALT;
+    UINT vk = 'F';
+    bool captured = false;
+    std::string hint = "Press the new key combination now (e.g. Ctrl+Shift+K or F9). Esc cancels.";
+};
+HotkeyDlgState gHkDlg;
+
+bool IsModifierVk(UINT vk) {
+    return vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+           vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
+           vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
+           vk == VK_LWIN || vk == VK_RWIN;
+}
+
+void HotkeyDlgCaptureKey(HWND hwnd, UINT vk) {
+    if (vk == VK_ESCAPE) {
+        SendMessageA(hwnd, WM_CLOSE, 0, 0);
+        return;
+    }
+    if (IsModifierVk(vk)) return;
+    UINT mods = 0;
+    if (GetKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
+    if (GetKeyState(VK_MENU) & 0x8000) mods |= MOD_ALT;
+    if (GetKeyState(VK_SHIFT) & 0x8000) mods |= MOD_SHIFT;
+    bool isFKey = (vk >= VK_F1 && vk <= VK_F24);
+    if (mods == 0 && !isFKey) {
+        gHkDlg.hint = "Please add Ctrl, Alt or Shift (only F1-F12 can be used without a modifier).";
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+    if (vk == VK_TAB) {
+        gHkDlg.hint = "Tab cannot be used as a hotkey. Press another key combination.";
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+    gHkDlg.mods = mods;
+    gHkDlg.vk = vk;
+    gHkDlg.captured = true;
+    gHkDlg.hint = "New hotkey: " + FormatHotkey(mods, vk) + ". Click SAVE to apply, or press another combination.";
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+LRESULT CALLBACK HotkeyDlgButtonSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_GETDLGCODE) {
+        return DefSubclassProc(hwnd, msg, wp, lp) | DLGC_WANTALLKEYS;
+    }
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+        if (gHkDlg.hwnd) HotkeyDlgCaptureKey(gHkDlg.hwnd, static_cast<UINT>(wp));
+        return 0;
+    }
+    if (msg == WM_SYSCHAR || msg == WM_CHAR) return 0;
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+LRESULT CALLBACK HotkeyDlgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CREATE: {
+            gHkDlg.hwnd = hwnd;
+            gHkDlg.mods = gApp.cfg.hotkeyMods;
+            gHkDlg.vk = gApp.cfg.hotkeyVk;
+            gHkDlg.captured = false;
+            gHkDlg.hint = "Press the new key combination now (e.g. Ctrl+Shift+K or F9). Esc cancels.";
+            TryEnableDarkTitleBar(hwnd);
+            int y = S(196);
+            gHkDlg.btnReset = CreateOwnerBtn(hwnd, "RESET DEFAULT", IDC_HK_RESET, S(20), y, S(140), S(32));
+            gHkDlg.btnSave = CreateOwnerBtn(hwnd, "SAVE", IDC_HK_SAVE, S(246), y, S(96), S(32));
+            gHkDlg.btnCancel = CreateOwnerBtn(hwnd, "CANCEL", IDC_HK_CANCEL, S(352), y, S(96), S(32));
+            SetWindowSubclass(gHkDlg.btnReset, HotkeyDlgButtonSubclassProc, 1, 0);
+            SetWindowSubclass(gHkDlg.btnSave, HotkeyDlgButtonSubclassProc, 1, 0);
+            SetWindowSubclass(gHkDlg.btnCancel, HotkeyDlgButtonSubclassProc, 1, 0);
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_GETDLGCODE:
+            return DLGC_WANTALLKEYS;
+        case WM_KEYDOWN:
+        case WM_SYSKEYDOWN:
+            HotkeyDlgCaptureKey(hwnd, static_cast<UINT>(wp));
+            return 0;
+        case WM_SYSCHAR:
+        case WM_CHAR:
+            return 0;
+        case WM_DRAWITEM: {
+            auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+            if (dis->CtlType == ODT_BUTTON) { DrawOwnerButton(dis); return TRUE; }
+            break;
+        }
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC hdcScreen = BeginPaint(hwnd, &ps);
+            RECT cr{};
+            GetClientRect(hwnd, &cr);
+            int W = cr.right - cr.left;
+            int H = cr.bottom - cr.top;
+            HDC hdc = CreateCompatibleDC(hdcScreen);
+            HBITMAP bmp = CreateCompatibleBitmap(hdcScreen, W, H);
+            HGDIOBJ oldBmp = SelectObject(hdc, bmp);
+            FillRect(hdc, &cr, gApp.brushBg);
+            RECT topBar{0, 0, W, S(4)};
+            HBRUSH rb = CreateSolidBrush(kColRed);
+            FillRect(hdc, &topBar, rb);
+            DeleteObject(rb);
+
+            RECT card{S(16), S(16), W - S(16), S(180)};
+            FillRoundedRect(hdc, card, S(10), kColCard, kColCardBorder, S(1));
+            RECT pip{S(30), S(28), S(33), S(39)};
+            HBRUSH pb = CreateSolidBrush(kColRed);
+            FillRect(hdc, &pip, pb);
+            DeleteObject(pb);
+
+            SetBkMode(hdc, TRANSPARENT);
+            HGDIOBJ oldFont = SelectObject(hdc, gApp.fontSection);
+            SetTextColor(hdc, kColTextSilver);
+            TextOutA(hdc, S(40), S(26), "SET GLOBAL HOTKEY", 17);
+
+            SelectObject(hdc, gApp.fontUi);
+            SetTextColor(hdc, kColTextSilver);
+            std::string cur = "Current hotkey: " + CurrentHotkeyText();
+            RECT rc1{S(30), S(50), W - S(30), S(70)};
+            DrawTextA(hdc, cur.c_str(), -1, &rc1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            RECT box{S(30), S(78), W - S(30), S(128)};
+            FillRoundedRect(hdc, box, S(8), RGB(14, 17, 23), gHkDlg.captured ? kColGreen : kColCyan, S(1));
+            std::string combo = FormatHotkey(gHkDlg.mods, gHkDlg.vk);
+            SelectObject(hdc, gApp.fontTitle);
+            SetTextColor(hdc, gHkDlg.captured ? kColGreen : kColCyan);
+            DrawTextA(hdc, combo.c_str(), -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            SelectObject(hdc, gApp.fontSmall);
+            SetTextColor(hdc, kColTextMuted);
+            RECT rh{S(30), S(136), W - S(30), S(172)};
+            DrawTextA(hdc, gHkDlg.hint.c_str(), -1, &rh, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+
+            SelectObject(hdc, oldFont);
+            BitBlt(hdcScreen, 0, 0, W, H, hdc, 0, 0, SRCCOPY);
+            SelectObject(hdc, oldBmp);
+            DeleteObject(bmp);
+            DeleteDC(hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_COMMAND: {
+            int id = LOWORD(wp);
+            if (HIWORD(wp) == BN_CLICKED) {
+                if (id == IDC_HK_RESET) {
+                    gHkDlg.mods = MOD_CONTROL | MOD_ALT;
+                    gHkDlg.vk = 'F';
+                    gHkDlg.captured = true;
+                    gHkDlg.hint = "Reset to default: Ctrl+Alt+F. Click SAVE to apply.";
+                    SetFocus(hwnd);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                if (id == IDC_HK_CANCEL) {
+                    SendMessageA(hwnd, WM_CLOSE, 0, 0);
+                    return 0;
+                }
+                if (id == IDC_HK_SAVE) {
+                    UINT oldMods = gApp.cfg.hotkeyMods;
+                    UINT oldVk = gApp.cfg.hotkeyVk;
+                    gApp.cfg.hotkeyMods = gHkDlg.mods;
+                    gApp.cfg.hotkeyVk = gHkDlg.vk;
+                    std::string newText = CurrentHotkeyText();
+                    bool failed = false;
+                    if (gApp.cfg.hotkeyEnabled) {
+                        ApplyHotkeySetting(gApp.hwnd, false);
+                        if (!gApp.hotkeyRegistered) {
+                            failed = true;
+                            // Revert to the previous combination and restore registration state.
+                            gApp.cfg.hotkeyMods = oldMods;
+                            gApp.cfg.hotkeyVk = oldVk;
+                            gApp.cfg.hotkeyEnabled = true;
+                            ApplyHotkeySetting(gApp.hwnd, false);
+                        }
+                    }
+                    if (failed) {
+                        AppendLog("[!] Hotkey " + newText + " could not be registered (already in use by another app). Kept " + CurrentHotkeyText() + ".");
+                        std::string m = "The hotkey " + newText + " could not be registered.\nIt is probably already in use by another app.\n\nYour previous hotkey (" + CurrentHotkeyText() + ") was kept.";
+                        MessageBoxA(hwnd, m.c_str(), "TM FFB ZERO - Set Global Hotkey", MB_OK | MB_ICONWARNING);
+                        gHkDlg.hint = "That combination is in use by another app. Press a different combination.";
+                        gHkDlg.mods = gApp.cfg.hotkeyMods;
+                        gHkDlg.vk = gApp.cfg.hotkeyVk;
+                        gHkDlg.captured = false;
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
+                    SaveConfig();
+                    UpdateHotkeyCheckboxLabel();
+                    AppendLog("Global hotkey set to " + newText + (gApp.cfg.hotkeyEnabled ? "." : " (hotkey is currently disabled; enable the Hotkey checkbox to use it)."));
+                    SendMessageA(hwnd, WM_CLOSE, 0, 0);
+                    return 0;
+                }
+            }
+            break;
+        }
+        case WM_CLOSE:
+            EnableWindow(gApp.hwnd, TRUE);
+            SetForegroundWindow(gApp.hwnd);
+            DestroyWindow(hwnd);
+            gHkDlg = {};
+            return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+void OpenHotkeyDialog(HWND parent) {
+    static bool registered = false;
+    const char* cls = "TMFFBZeroHotkeyDlg";
+    if (!registered) {
+        WNDCLASSEXA wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = HotkeyDlgWndProc;
+        wc.hInstance = GetModuleHandleA(nullptr);
+        wc.hIcon = LoadIconA(wc.hInstance, MAKEINTRESOURCEA(kAppIconId));
+        wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
+        wc.lpszClassName = cls;
+        if (RegisterClassExA(&wc)) registered = true;
+    }
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    RECT rc{0, 0, S(468), S(246)};
+    AdjustWindowRectEx(&rc, style, FALSE, 0);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    RECT pr{};
+    GetWindowRect(parent, &pr);
+    int x = pr.left + ((pr.right - pr.left) - w) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    EnableWindow(parent, FALSE);
+    HWND dlg = CreateWindowExA(
+        WS_EX_DLGMODALFRAME, cls, "Set Global Hotkey",
+        style, x, y, w, h, parent, nullptr, GetModuleHandleA(nullptr), nullptr);
+    if (!dlg) {
+        EnableWindow(parent, TRUE);
+        return;
+    }
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    SetFocus(dlg);
 }
 
 void OpenGameProfilesDialog(HWND parent) {
@@ -2579,7 +3444,7 @@ void CreateChildControls(HWND hwnd) {
     // Card 3: Custom Strength Sliders + Apply Custom
     int sliderX = pad + S(104);
     int applyW = S(132);
-    int valW = S(46);
+    int valW = S(54);
     int sliderW = cardW - S(104) - valW - applyW - S(30);
 
     gApp.sliderGain = CreateWindowExA(
@@ -2600,6 +3465,12 @@ void CreateChildControls(HWND hwnd) {
     SendMessageA(gApp.sliderAutocenter, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
     SendMessageA(gApp.sliderAutocenter, TBM_SETPOS, TRUE, gApp.cfg.customAutocenter);
 
+    {
+        int pctEditX = pad + cardW - S(196);
+        gApp.editGainPct = CreatePctEdit(hwnd, IDC_EDIT_GAIN_PCT, pctEditX, S(381), S(36), S(22), gApp.cfg.customGain);
+        gApp.editAcPct = CreatePctEdit(hwnd, IDC_EDIT_AC_PCT, pctEditX, S(409), S(36), S(22), gApp.cfg.customAutocenter);
+    }
+
     gApp.btnApplyCustom = CreateOwnerBtn(
         hwnd, "APPLY CUSTOM", IDC_BTN_APPLY_CUSTOM,
         pad + cardW - S(14) - applyW, S(382), applyW, S(48));
@@ -2607,13 +3478,16 @@ void CreateChildControls(HWND hwnd) {
     // Card 4: Automation, Tray & Game Profiles
     int profW = S(146);
     int chkAreaW = innerW - profW - S(12);
-    int c1W = S(136);
-    int c2W = S(156);
-    int c3W = chkAreaW - c1W - c2W;
+    int c1W = S(124);
+    int c2W = S(146);
+    int hkBtnW = S(70);
+    int c3W = chkAreaW - c1W - c2W - hkBtnW - S(6);
     int chkY = S(480);
     gApp.chkTray = CreateOwnerBtn(hwnd, "Minimize to tray", IDC_CHK_TRAY, innerX, chkY, c1W, S(24));
     gApp.chkHotkey = CreateOwnerBtn(hwnd, "Hotkey (Ctrl+Alt+F)", IDC_CHK_HOTKEY, innerX + c1W, chkY, c2W, S(24));
-    gApp.chkAutoApply = CreateOwnerBtn(hwnd, "Auto-apply on start/plug", IDC_CHK_AUTO_APPLY, innerX + c1W + c2W, chkY, c3W, S(24));
+    gApp.btnHotkeySet = CreateOwnerBtn(hwnd, "CHANGE...", IDC_BTN_HOTKEY_SET, innerX + c1W + c2W, chkY - S(1), hkBtnW, S(24));
+    gApp.chkAutoApply = CreateOwnerBtn(hwnd, "Auto-apply on start/plug", IDC_CHK_AUTO_APPLY, innerX + c1W + c2W + hkBtnW + S(6), chkY, c3W, S(24));
+    UpdateHotkeyCheckboxLabel();
     gApp.btnProfiles = CreateOwnerBtn(
         hwnd, "GAME PROFILES...", IDC_BTN_PROFILES,
         innerX + innerW - profW, S(477), profW, S(28));
@@ -2627,6 +3501,11 @@ void CreateChildControls(HWND hwnd) {
     gApp.btnClear = CreateOwnerBtn(
         hwnd, "CLEAR", IDC_BTN_CLEAR,
         pad + cardW - S(72), logCardY + S(8), S(58), S(20));
+
+    gApp.btnCheckUpdates = CreateOwnerBtn(
+        hwnd, "CHECK UPDATES", IDC_BTN_CHECK_UPDATES,
+        pad + cardW - S(72) - S(8) - S(126), logCardY + S(8), S(126), S(20));
+    UpdateCheckButtonLabel();
 
     gApp.editLog = CreateWindowExA(
         0, "EDIT", "",
@@ -2644,8 +3523,11 @@ void ShowTrayContextMenu(HWND hwnd) {
     if (!menu) return;
     bool visible = IsWindowVisible(hwnd) != FALSE;
     AppendMenuA(menu, MF_STRING, IDM_TRAY_SHOW, visible ? "Hide Window" : "Show TM FFB ZERO");
-    AppendMenuA(menu, MF_STRING, IDM_TRAY_TOGGLE,
-                (gApp.ffbCurrentlyKilled || gApp.heldDev) ? "Restore Normal FFB (100%)" : "Kill FFB (0%)");
+    {
+        std::string t = std::string((gApp.ffbCurrentlyKilled || gApp.heldDev) ? "Restore Normal FFB (100%)" : "Kill FFB (0%)");
+        if (gApp.cfg.hotkeyEnabled && gApp.hotkeyRegistered) t += "\t" + CurrentHotkeyText();
+        AppendMenuA(menu, MF_STRING, IDM_TRAY_TOGGLE, t.c_str());
+    }
     AppendMenuA(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuA(menu, MF_STRING, IDM_TRAY_EXIT, "Exit");
 
@@ -2686,6 +3568,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             if (gApp.cfg.hotkeyEnabled) ApplyHotkeySetting(hwnd, true);
             UpdateWatcherTimer(hwnd);
+            SetTimer(hwnd, IDT_UPDATE_STARTUP, 4000, nullptr);
+            SetTimer(hwnd, IDT_UPDATE_HOURLY, 60 * 60 * 1000, nullptr);
             if (gApp.cfg.autoApplyOnConnect && !gApp.devices.empty()) {
                 bool useCustom = (gApp.cfg.customGain > 0 || gApp.cfg.customAutocenter > 0);
                 ActionSmartKillOrCustom(useCustom, "AUTO-APPLY ON STARTUP", false);
@@ -2724,6 +3608,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SetBkColor(hdc, kColCard);
                 return reinterpret_cast<LRESULT>(gApp.brushCard);
             }
+            if (ctrl == gApp.editGainPct || ctrl == gApp.editAcPct) {
+                SetTextColor(hdc, kColCyan);
+                SetBkColor(hdc, RGB(14, 17, 23));
+                return reinterpret_cast<LRESULT>(gApp.brushPctBg);
+            }
             break;
         }
 
@@ -2738,12 +3627,18 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HWND ctrl = reinterpret_cast<HWND>(lp);
             if (ctrl == gApp.sliderGain) {
                 gApp.cfg.customGain = static_cast<int>(SendMessageA(gApp.sliderGain, TBM_GETPOS, 0, 0));
+                gApp.updatingControls = true;
+                SetPctEditText(gApp.editGainPct, gApp.cfg.customGain);
+                gApp.updatingControls = false;
                 RECT inv{S(480), S(376), S(590), S(408)};
                 InvalidateRect(hwnd, &inv, FALSE);
                 return 0;
             }
             if (ctrl == gApp.sliderAutocenter) {
                 gApp.cfg.customAutocenter = static_cast<int>(SendMessageA(gApp.sliderAutocenter, TBM_GETPOS, 0, 0));
+                gApp.updatingControls = true;
+                SetPctEditText(gApp.editAcPct, gApp.cfg.customAutocenter);
+                gApp.updatingControls = false;
                 RECT inv{S(480), S(404), S(590), S(436)};
                 InvalidateRect(hwnd, &inv, FALSE);
                 return 0;
@@ -2768,7 +3663,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_HOTKEY:
             if (wp == kHotkeyToggleId) {
-                ActionToggleFfbShortcut("HOTKEY Ctrl+Alt+F");
+                ActionToggleFfbShortcut(("HOTKEY " + CurrentHotkeyText()).c_str());
                 return 0;
             }
             break;
@@ -2779,7 +3674,24 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return TRUE;
 
+        case WM_UPDATE_CHECK_DONE:
+            HandleUpdateCheckDone(hwnd, wp != 0, reinterpret_cast<tmupdate::CheckResult*>(lp));
+            return 0;
+
+        case WM_UPDATE_DOWNLOAD_DONE:
+            HandleUpdateDownloadDone(hwnd, reinterpret_cast<DownloadResult*>(lp));
+            return 0;
+
         case WM_TIMER:
+            if (wp == IDT_UPDATE_STARTUP) {
+                KillTimer(hwnd, IDT_UPDATE_STARTUP);
+                MaybeAutoUpdateCheck("startup");
+                return 0;
+            }
+            if (wp == IDT_UPDATE_HOURLY) {
+                MaybeAutoUpdateCheck("hourly check");
+                return 0;
+            }
             if (wp == IDT_GAME_WATCHER) {
                 PollGameWatcher();
                 return 0;
@@ -2799,6 +3711,30 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_COMMAND: {
             int id = LOWORD(wp);
             int code = HIWORD(wp);
+            if ((id == IDC_EDIT_GAIN_PCT || id == IDC_EDIT_AC_PCT) && !gApp.updatingControls) {
+                bool isGain = (id == IDC_EDIT_GAIN_PCT);
+                HWND edit = isGain ? gApp.editGainPct : gApp.editAcPct;
+                HWND slider = isGain ? gApp.sliderGain : gApp.sliderAutocenter;
+                int& val = isGain ? gApp.cfg.customGain : gApp.cfg.customAutocenter;
+                if (code == EN_CHANGE) {
+                    int v = 0;
+                    if (ReadPctEditText(edit, v)) {
+                        int c = std::clamp(v, 0, 100);
+                        val = c;
+                        gApp.updatingControls = true;
+                        SendMessageA(slider, TBM_SETPOS, TRUE, c);
+                        if (c != v) SetPctEditText(edit, c);
+                        gApp.updatingControls = false;
+                    }
+                    return 0;
+                }
+                if (code == EN_KILLFOCUS) {
+                    gApp.updatingControls = true;
+                    SetPctEditText(edit, val);
+                    gApp.updatingControls = false;
+                    return 0;
+                }
+            }
             if (id == IDC_COMBO_DEVICE && code == CBN_SELCHANGE) {
                 int idx = static_cast<int>(SendMessageA(gApp.comboDevice, CB_GETCURSEL, 0, 0));
                 if (idx >= 0 && idx < static_cast<int>(gApp.devices.size())) {
@@ -2855,8 +3791,24 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     case IDC_BTN_PROFILES:
                         OpenGameProfilesDialog(hwnd);
                         break;
+                    case IDC_BTN_HOTKEY_SET:
+                        OpenHotkeyDialog(hwnd);
+                        break;
                     case IDC_BTN_CLEAR:
                         SetWindowTextA(gApp.editLog, "");
+                        break;
+                    case IDC_BTN_CHECK_UPDATES:
+                        if (gApp.updateAvailable && !gApp.updateCheckRunning && !gApp.updateDownloadRunning) {
+                            std::string m = "A new version of TM FFB ZERO is available!\n\nCurrent version: " + std::string(kAppVersion) +
+                                            "\nLatest version:  v" + gApp.latestVersion +
+                                            "\n\nDownload and install v" + gApp.latestVersion +
+                                            " from GitHub now? The app will restart automatically and keep your saved settings/presets.";
+                            if (MessageBoxA(hwnd, m.c_str(), "TM FFB ZERO - Update Available", MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+                                StartUpdateDownload(hwnd);
+                            }
+                        } else {
+                            StartUpdateCheck(true);
+                        }
                         break;
                     default: break;
                 }
@@ -2874,6 +3826,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DESTROY:
             KillTimer(hwnd, IDT_GAME_WATCHER);
             KillTimer(hwnd, IDT_DEVICE_DEBOUNCE);
+            KillTimer(hwnd, IDT_UPDATE_STARTUP);
+            KillTimer(hwnd, IDT_UPDATE_HOURLY);
             if (gApp.hotkeyRegistered) {
                 UnregisterHotKey(hwnd, kHotkeyToggleId);
                 gApp.hotkeyRegistered = false;
@@ -2909,6 +3863,7 @@ struct CliOptions {
     bool minimized = false;
     bool showHelp = false;
     std::string scanFolder;
+    bool checkUpdate = false;
 };
 
 std::vector<std::string> SplitCommandLine() {
@@ -2938,6 +3893,7 @@ CliOptions ParseCli(const std::vector<std::string>& args) {
         else if (a == "--silent") { opt.silent = true; }
         else if (a == "--minimized") { opt.minimized = true; }
         else if (a == "--help" || a == "-h" || a == "/?") { opt.showHelp = true; opt.headless = true; }
+        else if (a == "--check-update") { opt.checkUpdate = true; opt.headless = true; }
         else if (a == "--scan-folder" && i + 1 < args.size()) { opt.scanFolder = args[++i]; opt.headless = true; }
         else if (a == "--gain" && i + 1 < args.size()) {
             opt.hasGain = true;
@@ -2954,6 +3910,15 @@ CliOptions ParseCli(const std::vector<std::string>& args) {
 
 void EmitCliOutput(const std::string& text, bool silent, bool isHelp) {
     if (silent) return;
+    // Honor stdout redirection (e.g. "TM-FFB-Zero.exe --check-update > out.txt" or pipes).
+    HANDLE hRedirect = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD ftype = (hRedirect && hRedirect != INVALID_HANDLE_VALUE) ? GetFileType(hRedirect) : FILE_TYPE_UNKNOWN;
+    if (ftype == FILE_TYPE_DISK || ftype == FILE_TYPE_PIPE) {
+        DWORD written = 0;
+        std::string out = text + "\r\n";
+        WriteFile(hRedirect, out.data(), static_cast<DWORD>(out.size()), &written, nullptr);
+        return;
+    }
     if (AttachConsole(ATTACH_PARENT_PROCESS)) {
         HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
         if (hOut && hOut != INVALID_HANDLE_VALUE) {
@@ -2968,6 +3933,24 @@ void EmitCliOutput(const std::string& text, bool silent, bool isHelp) {
 }
 
 int RunHeadlessCli(const CliOptions& opt) {
+    if (opt.checkUpdate) {
+        tmupdate::CheckResult cr = tmupdate::CheckLatestRelease();
+        std::ostringstream oss;
+        oss << "TM FFB ZERO " << kAppVersion << " - GitHub update check (1immortal/tm-ffb-zero)\n";
+        if (!cr.ok) {
+            oss << "Update check failed: " << cr.error;
+            EmitCliOutput(oss.str(), opt.silent, false);
+            return 1;
+        }
+        int cmp = tmupdate::CompareVersions(cr.rel.version, kAppVersion);
+        oss << "Current version: " << kAppVersion << "\nLatest version:  " << cr.rel.tag << "\n";
+        oss << (cmp > 0 ? "Update available." : "You are on the latest version.");
+        if (!cr.rel.exeUrl.empty()) oss << "\nDirect .exe asset: " << cr.rel.exeUrl;
+        if (!cr.rel.zipUrl.empty()) oss << "\nPortable zip asset: " << cr.rel.zipUrl;
+        EmitCliOutput(oss.str(), opt.silent, false);
+        return cmp > 0 ? 2 : 0;
+    }
+
     if (!opt.scanFolder.empty()) {
         LoadConfig();
         auto found = tmscanner::ScanFolderForDrivingGames(opt.scanFolder, gApp.cfg.presets);
@@ -2994,6 +3977,8 @@ int RunHeadlessCli(const CliOptions& opt) {
             "  --restore             Restore normal FFB (Raw HID + DirectInput) and exit\n"
             "  --silent              Suppress console/dialog output (exit 0=ok, 1=fail)\n"
             "  --minimized           Launch GUI minimized to the system tray\n"
+            "  --scan-folder <path>  Scan a games folder, save discovered presets, and exit\n"
+            "  --check-update        Check GitHub Releases (exit 0=up to date, 2=update available, 1=error)\n"
             "  --help                Show this usage summary\n";
         EmitCliOutput(usage, opt.silent, true);
         return 0;
