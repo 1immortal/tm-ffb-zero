@@ -1,4 +1,4 @@
-// TM FFB ZERO v2.3.1 \x97 Unofficial Force Feedback Killswitch for Thrustmaster Wheels
+// TM FFB ZERO v2.3.2 \x97 Unofficial Force Feedback Killswitch for Thrustmaster Wheels
 // UNOFFICIAL COMMUNITY TOOL \x97 Not affiliated with, endorsed by, or connected to
 // Thrustmaster (Guillemot Corporation).
 //
@@ -40,7 +40,7 @@ namespace {
 
 constexpr uint16_t kVidThrustmaster = 0x044F;
 constexpr int kAppIconId = 101;
-constexpr const char* kAppVersion = "v2.3.1";
+constexpr const char* kAppVersion = "v2.3.2";
 using tmscanner::GamePreset;
 
 constexpr UINT WM_TRAYICON = WM_APP + 1;
@@ -1841,14 +1841,17 @@ LRESULT CALLBACK DarkEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
             if (hdc) {
                 RECT wr{};
                 GetWindowRect(hwnd, &wr);
-                OffsetRect(&wr, -wr.left, -wr.top);
+                // Save the screen origin BEFORE moving wr to window-relative coords.
+                const int ox = wr.left;
+                const int oy = wr.top;
+                OffsetRect(&wr, -ox, -oy);
                 // Window DC covers the client area too. On real Windows nothing clips
                 // WM_NCPAINT to the non-client border, so exclude the client rect;
                 // otherwise the frame fill erases the edit text on every frame redraw.
                 RECT cr{};
                 GetClientRect(hwnd, &cr);
                 MapWindowPoints(hwnd, nullptr, reinterpret_cast<POINT*>(&cr), 2);
-                OffsetRect(&cr, -wr.left, -wr.top);
+                OffsetRect(&cr, -ox, -oy); // now window-relative, e.g. (5, 5, w-5, h-5)
                 int saved = SaveDC(hdc);
                 ExcludeClipRect(hdc, cr.left, cr.top, cr.right, cr.bottom);
                 bool pct = (GetWindowLongPtrA(hwnd, GWL_STYLE) & ES_CENTER) != 0;
@@ -1862,9 +1865,8 @@ LRESULT CALLBACK DarkEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
         case WM_SETFOCUS:
         case WM_KILLFOCUS: {
             LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
-            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-            RedrawWindow(hwnd, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE);
+            // No SWP_FRAMECHANGED here: it can reset EM_SETRECT text formatting on real Windows.
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW);
             return r;
         }
         default: break;
