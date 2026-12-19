@@ -1,4 +1,4 @@
-// TM FFB ZERO v2.3.2 \x97 Unofficial Force Feedback Killswitch for Thrustmaster Wheels
+// TM FFB ZERO v2.4.0 \x97 Unofficial Force Feedback Killswitch for Thrustmaster Wheels
 // UNOFFICIAL COMMUNITY TOOL \x97 Not affiliated with, endorsed by, or connected to
 // Thrustmaster (Guillemot Corporation).
 //
@@ -40,17 +40,21 @@ namespace {
 
 constexpr uint16_t kVidThrustmaster = 0x044F;
 constexpr int kAppIconId = 101;
-constexpr const char* kAppVersion = "v2.3.2";
+constexpr const char* kAppVersion = "v2.4.0";
 using tmscanner::GamePreset;
 
 constexpr UINT WM_TRAYICON = WM_APP + 1;
 constexpr UINT kTrayIconId = 1;
-constexpr int kHotkeyToggleId = 1;
+constexpr int kHotkeyToggleId = 1; // legacy (unused since v2.4.0)
+constexpr int kHotkeyIdZero = 11;
+constexpr int kHotkeyIdCustom = 12;
+constexpr int kHotkeyIdOriginal = 13;
 
 constexpr UINT_PTR IDT_GAME_WATCHER = 101;
 constexpr UINT_PTR IDT_DEVICE_DEBOUNCE = 102;
 constexpr UINT_PTR IDT_UPDATE_STARTUP = 103;
 constexpr UINT_PTR IDT_UPDATE_HOURLY = 104;
+constexpr UINT_PTR IDT_HK_BALLOON_CLEANUP = 105;
 constexpr UINT WM_UPDATE_CHECK_DONE = WM_APP + 10;
 constexpr UINT WM_UPDATE_DOWNLOAD_DONE = WM_APP + 11;
 constexpr long long kUpdateCheckIntervalSec = 86400;
@@ -88,6 +92,9 @@ enum TrayMenuId : UINT {
     IDM_TRAY_SHOW   = 2001,
     IDM_TRAY_TOGGLE = 2002,
     IDM_TRAY_EXIT   = 2003,
+    IDM_TRAY_HK_ZERO = 2004,
+    IDM_TRAY_HK_CUSTOM = 2005,
+    IDM_TRAY_HK_ORIGINAL = 2006,
 };
 
 // Game Profiles & Presets Dialog Control IDs
@@ -209,6 +216,11 @@ struct AppConfig {
     bool hotkeyEnabled = false;
     UINT hotkeyMods = MOD_CONTROL | MOD_ALT;
     UINT hotkeyVk = 'F';
+    // v2.4.0: three action hotkeys (vk 0 = cleared / disabled)
+    UINT hkMods[3] = {MOD_CONTROL | MOD_ALT, MOD_CONTROL | MOD_ALT, MOD_CONTROL | MOD_ALT};
+    UINT hkVk[3] = {'0', 'C', 'R'};
+    int customTargetGain = 35;
+    int customTargetAc = 0;
     bool autoApplyOnConnect = false;
     bool watcherEnabled = false;
     bool watcherAutoRestore = true;
@@ -250,6 +262,7 @@ struct AppState {
     bool comInitialized = false;
     bool trayAdded = false;
     bool hotkeyRegistered = false;
+    bool hkRegistered[3] = {false, false, false};
     bool ffbCurrentlyKilled = false;
     bool watchedGameRunning = false;
     std::string activeGameName;
@@ -507,6 +520,87 @@ std::string ResolveConfigPath() {
     return localIni.empty() ? "tm-ffb-zero.ini" : localIni;
 }
 
+
+// -----------------------------------------------------------------------------
+// v2.4.0: three action hotkeys (0% FFB / Custom FFB / Original Driver FFB)
+// -----------------------------------------------------------------------------
+enum HotkeyAction : int { HK_ZERO = 0, HK_CUSTOM = 1, HK_ORIGINAL = 2, HK_COUNT = 3 };
+const UINT kHkDefaultVk[3] = {'0', 'C', 'R'};
+const int kHkIds[3] = {kHotkeyIdZero, kHotkeyIdCustom, kHotkeyIdOriginal};
+const char* kHkActionName[3] = {"0% FFB", "Custom FFB", "Original / Driver FFB"};
+
+std::string CurrentHotkeyText();
+std::string FormatHotkey(UINT mods, UINT vk);
+
+std::string ActionHotkeyText(int i) {
+    if (i < 0 || i >= HK_COUNT || gApp.cfg.hkVk[i] == 0) return "Not set";
+    return FormatHotkey(gApp.cfg.hkMods[i], gApp.cfg.hkVk[i]);
+}
+
+std::string CustomTargetText() {
+    return std::to_string(gApp.cfg.customTargetGain) + "% / " + std::to_string(gApp.cfg.customTargetAc) + "%";
+}
+
+// Reads an optional integer key; returns false when the key is absent.
+bool ReadIniOptionalInt(const char* f, const char* sec, const char* key, int& out) {
+    char buf[64]{};
+    DWORD n = GetPrivateProfileStringA(sec, key, "\x01", buf, sizeof(buf), f);
+    if (n == 1 && buf[0] == '\x01') return false;
+    std::string t = TrimAscii(buf);
+    if (t.empty()) return false;
+    out = std::atoi(t.c_str());
+    return true;
+}
+
+void LoadActionHotkeys(const char* f) {
+    const char* modKeys[3] = {"HotkeyZeroMods", "HotkeyCustomMods", "HotkeyOriginalMods"};
+    const char* vkKeys[3] = {"HotkeyZeroVk", "HotkeyCustomVk", "HotkeyOriginalVk"};
+    bool anyNew = false;
+    for (int i = 0; i < HK_COUNT; ++i) {
+        int v = 0;
+        gApp.cfg.hkMods[i] = MOD_CONTROL | MOD_ALT;
+        gApp.cfg.hkVk[i] = kHkDefaultVk[i];
+        if (ReadIniOptionalInt(f, "Settings", modKeys[i], v)) {
+            anyNew = true;
+            gApp.cfg.hkMods[i] = static_cast<UINT>(v) & (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN);
+        }
+        if (ReadIniOptionalInt(f, "Settings", vkKeys[i], v)) {
+            anyNew = true;
+            gApp.cfg.hkVk[i] = (v < 0 || v > 0xFE) ? kHkDefaultVk[i] : static_cast<UINT>(v);
+        }
+    }
+    // Upgrade from <= v2.3.x: keep a user-customized single toggle hotkey as the 0% FFB hotkey.
+    if (!anyNew) {
+        int oldVk = 0, oldMods = 0;
+        if (ReadIniOptionalInt(f, "Settings", "HotkeyVk", oldVk) && oldVk > 0 && oldVk <= 0xFE) {
+            ReadIniOptionalInt(f, "Settings", "HotkeyMods", oldMods);
+            UINT m = static_cast<UINT>(oldMods) & (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN);
+            if (!(oldVk == 'F' && m == (MOD_CONTROL | MOD_ALT))) {
+                gApp.cfg.hkVk[HK_ZERO] = static_cast<UINT>(oldVk);
+                gApp.cfg.hkMods[HK_ZERO] = m;
+            }
+        }
+    }
+    // Custom FFB target: default 35 / 0, seeded from the saved slider values when upgrading.
+    int v = 0;
+    if (ReadIniOptionalInt(f, "Settings", "custom_gain_percent", v)) {
+        gApp.cfg.customTargetGain = std::clamp(v, 0, 100);
+    } else if (gApp.cfg.customGain > 0 && gApp.cfg.customGain < 100) {
+        gApp.cfg.customTargetGain = gApp.cfg.customGain;
+    } else {
+        gApp.cfg.customTargetGain = 35;
+    }
+    if (ReadIniOptionalInt(f, "Settings", "custom_autocenter_percent", v)) {
+        gApp.cfg.customTargetAc = std::clamp(v, 0, 100);
+    } else if (ReadIniOptionalInt(f, "Settings", "CustomAutocenter", v)) {
+        gApp.cfg.customTargetAc = std::clamp(v, 0, 100);
+    } else {
+        gApp.cfg.customTargetAc = 0;
+    }
+}
+
+void LoadActionHotkeys(const char* f);
+
 void LoadConfig() {
     gApp.configPath = ResolveConfigPath();
     const char* f = gApp.configPath.c_str();
@@ -517,6 +611,7 @@ void LoadConfig() {
     gApp.cfg.hotkeyMods = static_cast<UINT>(GetPrivateProfileIntA("Settings", "HotkeyMods", MOD_CONTROL | MOD_ALT, f)) & (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN);
     gApp.cfg.hotkeyVk = static_cast<UINT>(GetPrivateProfileIntA("Settings", "HotkeyVk", 'F', f));
     if (gApp.cfg.hotkeyVk == 0 || gApp.cfg.hotkeyVk > 0xFE) gApp.cfg.hotkeyVk = 'F';
+    LoadActionHotkeys(f);
     gApp.cfg.autoApplyOnConnect = GetPrivateProfileIntA("Settings", "AutoApplyOnConnect", 0, f) != 0;
     gApp.cfg.autoCheckUpdates = GetPrivateProfileIntA("Settings", "AutoCheckUpdates", 1, f) != 0;
     gApp.cfg.watcherEnabled = GetPrivateProfileIntA("Watcher", "Enabled", 0, f) != 0;
@@ -580,6 +675,14 @@ void SaveConfig() {
     writeInt("Settings", "HotkeyEnabled", gApp.cfg.hotkeyEnabled ? 1 : 0);
     writeInt("Settings", "HotkeyMods", static_cast<int>(gApp.cfg.hotkeyMods));
     writeInt("Settings", "HotkeyVk", static_cast<int>(gApp.cfg.hotkeyVk));
+    writeInt("Settings", "HotkeyZeroMods", static_cast<int>(gApp.cfg.hkMods[0]));
+    writeInt("Settings", "HotkeyZeroVk", static_cast<int>(gApp.cfg.hkVk[0]));
+    writeInt("Settings", "HotkeyCustomMods", static_cast<int>(gApp.cfg.hkMods[1]));
+    writeInt("Settings", "HotkeyCustomVk", static_cast<int>(gApp.cfg.hkVk[1]));
+    writeInt("Settings", "HotkeyOriginalMods", static_cast<int>(gApp.cfg.hkMods[2]));
+    writeInt("Settings", "HotkeyOriginalVk", static_cast<int>(gApp.cfg.hkVk[2]));
+    writeInt("Settings", "custom_gain_percent", gApp.cfg.customTargetGain);
+    writeInt("Settings", "custom_autocenter_percent", gApp.cfg.customTargetAc);
     writeInt("Settings", "AutoApplyOnConnect", gApp.cfg.autoApplyOnConnect ? 1 : 0);
     writeInt("Settings", "AutoCheckUpdates", gApp.cfg.autoCheckUpdates ? 1 : 0);
     {
@@ -1232,8 +1335,12 @@ std::string BuildRuntimeStateSection() {
     oss << "  FFB Killed state: " << (gApp.ffbCurrentlyKilled ? "Yes (0%)" : "No") << "\r\n";
     oss << "  Game Watcher: " << (gApp.cfg.watcherEnabled ? "Enabled" : "Disabled")
         << ", Auto-restore on exit: " << (gApp.cfg.watcherAutoRestore ? "Yes" : "No") << "\r\n";
-    oss << "  Hotkey: " << (gApp.cfg.hotkeyEnabled ? "Enabled" : "Disabled") << ", combo " << CurrentHotkeyText()
-        << (gApp.cfg.hotkeyEnabled && !gApp.hotkeyRegistered ? " (NOT registered)" : "") << "\r\n";
+    oss << "  Hotkeys: " << (gApp.cfg.hotkeyEnabled ? "Enabled" : "Disabled") << "\r\n";
+    for (int i = 0; i < HK_COUNT; ++i) {
+        oss << "    " << kHkActionName[i] << ": " << ActionHotkeyText(i)
+            << (gApp.cfg.hotkeyEnabled && gApp.cfg.hkVk[i] != 0 && !gApp.hkRegistered[i] ? " (NOT registered)" : "") << "\r\n";
+    }
+    oss << "  Custom FFB target: Gain " << gApp.cfg.customTargetGain << "%, Auto-Center " << gApp.cfg.customTargetAc << "%\r\n";
     oss << "  Auto-apply on start / USB plug-in: " << (gApp.cfg.autoApplyOnConnect ? "Enabled" : "Disabled") << "\r\n";
     return oss.str();
 }
@@ -1516,7 +1623,7 @@ void AddTrayIcon(HWND hwnd) {
     nid.uCallbackMessage = WM_TRAYICON;
     nid.hIcon = LoadIconA(GetModuleHandleA(nullptr), MAKEINTRESOURCEA(kAppIconId));
     std::string tip = std::string("TM FFB ZERO ") + kAppVersion + " (Unofficial)";
-    if (gApp.cfg.hotkeyEnabled && gApp.hotkeyRegistered) tip += " - " + CurrentHotkeyText() + " toggles FFB";
+    if (gApp.cfg.hotkeyEnabled) tip += " - right-click for FFB hotkeys";
     std::snprintf(nid.szTip, sizeof(nid.szTip), "%s", tip.c_str());
     gApp.trayAdded = Shell_NotifyIconA(NIM_ADD, &nid) != FALSE;
 }
@@ -1608,6 +1715,7 @@ std::string CurrentHotkeyText() {
 constexpr int kAutoCol2Offset = 292;
 constexpr int kAutoClusterGap = 20;
 constexpr int kChangeBtnW = 86;
+constexpr int kHotkeysBtnW = 100;
 
 int HotkeyChipWidthFor(const std::string& text) {
     HWND ref = gApp.hwnd;
@@ -1622,6 +1730,11 @@ int HotkeyChipWidthFor(const std::string& text) {
 
 void LayoutHotkeyCluster() {
     if (!gApp.btnHotkeySet || !gApp.hwnd) return;
+    // v2.4.0: fixed position right after the "Hotkeys" checkbox; summary text follows the button.
+    SetWindowPos(gApp.btnHotkeySet, nullptr, S(16) + S(14) + S(92), S(526), S(kHotkeysBtnW), S(24), SWP_NOZORDER | SWP_NOACTIVATE);
+    InvalidateRect(gApp.hwnd, nullptr, FALSE);
+    return;
+
     int innerX = S(16) + S(14);
     int chipX = innerX + S(76);
     int col2X = innerX + S(kAutoCol2Offset);
@@ -1637,33 +1750,144 @@ void LayoutHotkeyCluster() {
 
 void UpdateHotkeyCheckboxLabel() {
     if (!gApp.chkHotkey) return;
-    std::string t = "Hotkey";
+    std::string t = "Hotkeys";
     SetWindowTextA(gApp.chkHotkey, t.c_str());
     if (gApp.hwnd) InvalidateRect(gApp.hwnd, nullptr, FALSE);
     LayoutHotkeyCluster();
     InvalidateRect(gApp.chkHotkey, nullptr, FALSE);
 }
 
+
+void ShowHotkeyBalloon(const std::string& title, const std::string& text) {
+    bool addedHere = false;
+    if (!gApp.trayAdded) {
+        AddTrayIcon(gApp.hwnd);
+        addedHere = gApp.trayAdded;
+    }
+    if (!gApp.trayAdded) return;
+    NOTIFYICONDATAA nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = gApp.hwnd;
+    nid.uID = kTrayIconId;
+    nid.uFlags = NIF_INFO;
+    std::snprintf(nid.szInfoTitle, sizeof(nid.szInfoTitle), "%s", title.c_str());
+    std::snprintf(nid.szInfo, sizeof(nid.szInfo), "%s", text.c_str());
+    nid.dwInfoFlags = NIIF_INFO;
+    Shell_NotifyIconA(NIM_MODIFY, &nid);
+    if (addedHere) {
+        // Keep the icon only while minimized; remove the temporary one shortly after.
+        SetTimer(gApp.hwnd, IDT_HK_BALLOON_CLEANUP, 6000, nullptr);
+    }
+}
+
+void SetPctEditText(HWND edit, int v);
+
+void SyncMainSlidersTo(int gain, int ac) {
+    gApp.updatingControls = true;
+    gApp.cfg.customGain = std::clamp(gain, 0, 100);
+    gApp.cfg.customAutocenter = std::clamp(ac, 0, 100);
+    if (gApp.sliderGain) { SendMessageA(gApp.sliderGain, TBM_SETPOS, TRUE, gApp.cfg.customGain); InvalidateRect(gApp.sliderGain, nullptr, FALSE); }
+    if (gApp.sliderAutocenter) { SendMessageA(gApp.sliderAutocenter, TBM_SETPOS, TRUE, gApp.cfg.customAutocenter); InvalidateRect(gApp.sliderAutocenter, nullptr, FALSE); }
+    SetPctEditText(gApp.editGainPct, gApp.cfg.customGain);
+    SetPctEditText(gApp.editAcPct, gApp.cfg.customAutocenter);
+    gApp.updatingControls = false;
+}
+
+// Runs one of the three hotkey actions (also used by the tray menu).
+void RunHotkeyAction(int action, const char* source) {
+    std::string src = source ? source : "HOTKEY";
+    std::string msg;
+    if (gApp.heldDev) ReleaseHeldLock(true);
+    if (action == HK_ZERO) {
+        SyncMainSlidersTo(0, 0);
+        ActionRawHidApply(0, 0, (src + ": 0% FFB").c_str());
+        msg = "0% FFB applied (Gain 0%, Auto-Center 0%).";
+    } else if (action == HK_CUSTOM) {
+        int g = gApp.cfg.customTargetGain;
+        int a = gApp.cfg.customTargetAc;
+        SyncMainSlidersTo(g, a);
+        ActionRawHidApply(g, a, (src + ": CUSTOM FFB " + CustomTargetText()).c_str());
+        msg = "Custom FFB applied (Gain " + std::to_string(g) + "%, Auto-Center " + std::to_string(a) + "%).";
+    } else {
+        ActionRestoreNormalFfb((src + ": ORIGINAL / DRIVER FFB").c_str());
+        msg = "Original / Driver FFB restored (Gain 100%, Auto-Center override off).";
+    }
+    AppendLog("[Hotkey] " + src + " -> " + std::string(kHkActionName[action]) + ": " + msg);
+    ShowHotkeyBalloon(std::string("TM FFB ZERO - ") + kHkActionName[action], msg);
+    SaveConfig();
+}
+
+std::string HotkeySummaryText() {
+    if (!gApp.cfg.hotkeyEnabled) return "Hotkeys off";
+    int n = 0;
+    for (int i = 0; i < HK_COUNT; ++i) if (gApp.cfg.hkVk[i] != 0 && gApp.hkRegistered[i]) ++n;
+    if (n == 0) return "None active";
+    return std::to_string(n) + " active";
+}
+
+std::string HotkeyTooltipText() {
+    std::string t = "Global FFB hotkeys (work mid-game without alt-tabbing):\n";
+    for (int i = 0; i < HK_COUNT; ++i) {
+        t += "  " + std::string(kHkActionName[i]) + ": " + ActionHotkeyText(i);
+        if (i == HK_CUSTOM) t += "  (target " + CustomTargetText() + ")";
+        if (gApp.cfg.hkVk[i] != 0 && gApp.cfg.hotkeyEnabled && !gApp.hkRegistered[i]) t += "  [not registered]";
+        t += "\n";
+    }
+    t += gApp.cfg.hotkeyEnabled ? "Hotkeys are enabled." : "Hotkeys are disabled (tick the Hotkeys checkbox).";
+    t += "\nClick HOTKEYS... to change them or the Custom FFB target.";
+    return t;
+}
+
+std::string gHotkeyTipStorage;
+
+void RefreshHotkeyTooltip() {
+    if (!gApp.tooltip || !gApp.btnHotkeySet) return;
+    gHotkeyTipStorage = HotkeyTooltipText();
+    TOOLINFOA ti{};
+    ti.cbSize = sizeof(ti);
+    ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+    ti.hwnd = gApp.hwnd;
+    ti.uId = reinterpret_cast<UINT_PTR>(gApp.btnHotkeySet);
+    ti.lpszText = const_cast<char*>(gHotkeyTipStorage.c_str());
+    SendMessageA(gApp.tooltip, TTM_UPDATETIPTEXTA, 0, reinterpret_cast<LPARAM>(&ti));
+    ti.uId = reinterpret_cast<UINT_PTR>(gApp.chkHotkey);
+    SendMessageA(gApp.tooltip, TTM_UPDATETIPTEXTA, 0, reinterpret_cast<LPARAM>(&ti));
+}
+
 void ApplyHotkeySetting(HWND hwnd, bool logChange) {
+    for (int i = 0; i < HK_COUNT; ++i) {
+        if (gApp.hkRegistered[i]) {
+            UnregisterHotKey(hwnd, kHkIds[i]);
+            gApp.hkRegistered[i] = false;
+        }
+    }
     if (gApp.hotkeyRegistered) {
         UnregisterHotKey(hwnd, kHotkeyToggleId);
         gApp.hotkeyRegistered = false;
     }
     if (gApp.cfg.hotkeyEnabled) {
-        if (RegisterHotKey(hwnd, kHotkeyToggleId, gApp.cfg.hotkeyMods | MOD_NOREPEAT, gApp.cfg.hotkeyVk)) {
-            gApp.hotkeyRegistered = true;
-            if (logChange) AppendLog("Global hotkey registered: " + CurrentHotkeyText() + " toggles FFB (0% / Restore).");
-        } else {
-            gApp.cfg.hotkeyEnabled = false;
-            if (gApp.chkHotkey) InvalidateRect(gApp.chkHotkey, nullptr, FALSE);
-            if (logChange) AppendLog("[!] Could not register " + CurrentHotkeyText() + " hotkey (may be used by another app).");
+        std::string ok, fail;
+        for (int i = 0; i < HK_COUNT; ++i) {
+            if (gApp.cfg.hkVk[i] == 0) continue;
+            if (RegisterHotKey(hwnd, kHkIds[i], gApp.cfg.hkMods[i] | MOD_NOREPEAT, gApp.cfg.hkVk[i])) {
+                gApp.hkRegistered[i] = true;
+                ok += (ok.empty() ? "" : ", ") + std::string(kHkActionName[i]) + " = " + ActionHotkeyText(i);
+            } else {
+                fail += (fail.empty() ? "" : ", ") + std::string(kHkActionName[i]) + " = " + ActionHotkeyText(i);
+            }
+        }
+        if (logChange) {
+            if (!ok.empty()) AppendLog("Global hotkeys registered: " + ok + ".");
+            if (!fail.empty()) AppendLog("[!] Could not register hotkey(s): " + fail + " (may be used by another app).");
+            if (ok.empty() && fail.empty()) AppendLog("Global hotkeys enabled, but all three are cleared.");
         }
     } else if (logChange) {
-        AppendLog("Global hotkey " + CurrentHotkeyText() + " disabled.");
+        AppendLog("Global hotkeys disabled.");
     }
+    if (gApp.chkHotkey) InvalidateRect(gApp.chkHotkey, nullptr, FALSE);
+    if (gApp.hwnd) InvalidateRect(gApp.hwnd, nullptr, FALSE);
+    RefreshHotkeyTooltip();
 }
-
-
 
 // -----------------------------------------------------------------------------
 // Editable percentage text boxes synced with sliders (two-way)
@@ -2066,29 +2290,6 @@ LRESULT CALLBACK SliderSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, U
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
-void DrawHotkeyChip(HDC hdc, int x, int y, int h, int* outRight) {
-    std::string text = CurrentHotkeyText();
-    HGDIOBJ old = SelectObject(hdc, gApp.fontUiBold);
-    SIZE sz{};
-    GetTextExtentPoint32A(hdc, text.c_str(), static_cast<int>(text.size()), &sz);
-    int w = sz.cx + S(18);
-    if (gApp.hotkeyChipW > 0 && gApp.hotkeyChipW < w) w = gApp.hotkeyChipW;
-    RECT chip{x, y + (h - S(24)) / 2, x + w, y + (h - S(24)) / 2 + S(24)};
-    FillRoundedRect(hdc, chip, S(6), kColInputBg, kColBtnBorder, S(1));
-    // subtle bottom edge for a keycap feel
-    RECT lip{chip.left + S(3), chip.bottom - S(3), chip.right - S(3), chip.bottom - S(2)};
-    HBRUSH lb = CreateSolidBrush(RGB(40, 46, 61));
-    FillRect(hdc, &lip, lb);
-    DeleteObject(lb);
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, gApp.cfg.hotkeyEnabled ? kColTextPrimary : kColTextMuted);
-    RECT tr = chip;
-    tr.left += S(4);
-    tr.right -= S(4);
-    DrawTextA(hdc, text.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    SelectObject(hdc, old);
-    if (outRight) *outRight = chip.right;
-}
 
 DWORD WINAPI UpdateCheckThreadProc(LPVOID param) {
     bool manual = param != nullptr;
@@ -2955,9 +3156,15 @@ void PaintMainWindow(HWND hwnd, HDC hdcScreen) {
     {
         int innerX = pad + S(14);
         int rowH = S(28);
-        int hkX = innerX + S(76);
-        int chipRight = hkX;
-        DrawHotkeyChip(hdc, hkX, S(524), rowH, &chipRight);
+        // v2.4.0: [Hotkeys] [HOTKEYS...] [summary]   ... gap ... [Auto-apply on start/plug]
+        int sumX = innerX + S(92) + S(kHotkeysBtnW) + S(10);
+        int col2X = innerX + S(kAutoCol2Offset);
+        RECT sr{sumX, S(524), col2X - S(10), S(524) + rowH};
+        std::string sum = HotkeySummaryText();
+        SelectObject(hdc, gApp.fontSmall);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, gApp.cfg.hotkeyEnabled ? kColTextSilver : kColTextMuted);
+        DrawTextA(hdc, sum.c_str(), -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
 
     // Card 5: Telemetry Log
@@ -3107,12 +3314,9 @@ void CreateTooltips(HWND hwnd) {
     AddTooltip(gApp.chkTray,
         "When enabled, minimizing TM FFB ZERO hides it to the Windows system tray. "
         "Double-click the tray icon to restore, or right-click to toggle FFB / Exit.");
-    AddTooltip(gApp.btnHotkeySet,
-        "Opens the Set Global Hotkey dialog: press any key combination (Ctrl/Alt/Shift + a key, or F1-F12 alone) "
-        "to choose your own FFB toggle hotkey.");
-    AddTooltip(gApp.chkHotkey,
-        "Registers the global hotkey (default Ctrl+Alt+F, change it with the CHANGE... button) to toggle between 0% FFB and Restored 100% FFB mid-game "
-        "without alt-tabbing.");
+    gHotkeyTipStorage = HotkeyTooltipText();
+    AddTooltip(gApp.btnHotkeySet, gHotkeyTipStorage.c_str());
+    AddTooltip(gApp.chkHotkey, gHotkeyTipStorage.c_str());
     AddTooltip(gApp.chkStartWin,
         "Starts TM FFB ZERO minimized to the system tray when you sign in to Windows. "
         "Uses the same HKCU Run entry as the Setup installer's \"Start with Windows\" option, "
@@ -3779,14 +3983,24 @@ LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 
+
 // -----------------------------------------------------------------------------
-// Set Global Hotkey dialog (dark motorsport theme)
+// Configure Global Hotkeys dialog (v2.4.0, dark motorsport theme)
 // -----------------------------------------------------------------------------
 
 enum HotkeyDlgId : int {
     IDC_HK_RESET  = 4001,
     IDC_HK_SAVE   = 4002,
     IDC_HK_CANCEL = 4003,
+    IDC_HK_CHANGE0 = 4010,
+    IDC_HK_CLEAR0  = 4011,
+    IDC_HK_CHANGE1 = 4012,
+    IDC_HK_CLEAR1  = 4013,
+    IDC_HK_CHANGE2 = 4014,
+    IDC_HK_CLEAR2  = 4015,
+    IDC_HK_USE_CURRENT = 4020,
+    IDC_HK_EDIT_GAIN = 4021,
+    IDC_HK_EDIT_AC = 4022,
 };
 
 struct HotkeyDlgState {
@@ -3794,10 +4008,19 @@ struct HotkeyDlgState {
     HWND btnReset = nullptr;
     HWND btnSave = nullptr;
     HWND btnCancel = nullptr;
-    UINT mods = MOD_CONTROL | MOD_ALT;
-    UINT vk = 'F';
-    bool captured = false;
-    std::string hint = "Press the new key combination now (e.g. Ctrl+Shift+K or F9). Esc cancels.";
+    HWND btnChange[3] = {nullptr, nullptr, nullptr};
+    HWND btnClear[3] = {nullptr, nullptr, nullptr};
+    HWND btnUseCurrent = nullptr;
+    HWND editGain = nullptr;
+    HWND editAc = nullptr;
+    HWND tooltip = nullptr;
+    UINT mods[3] = {MOD_CONTROL | MOD_ALT, MOD_CONTROL | MOD_ALT, MOD_CONTROL | MOD_ALT};
+    UINT vk[3] = {'0', 'C', 'R'};
+    int capturing = -1;          // row currently capturing a combo, -1 = none
+    UINT capPrevMods = 0;
+    UINT capPrevVk = 0;
+    bool hintWarn = false;
+    std::string hint = "Click CHANGE on a row, then press the new key combination. Esc cancels.";
 };
 HotkeyDlgState gHkDlg;
 
@@ -3808,9 +4031,28 @@ bool IsModifierVk(UINT vk) {
            vk == VK_LWIN || vk == VK_RWIN;
 }
 
+void HotkeyDlgSetHint(HWND hwnd, const std::string& h, bool warn) {
+    gHkDlg.hint = h;
+    gHkDlg.hintWarn = warn;
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void HotkeyDlgEndCapture(HWND hwnd) {
+    gHkDlg.capturing = -1;
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
 void HotkeyDlgCaptureKey(HWND hwnd, UINT vk) {
+    if (gHkDlg.capturing < 0) {
+        if (vk == VK_ESCAPE) SendMessageA(hwnd, WM_CLOSE, 0, 0);
+        return;
+    }
+    int row = gHkDlg.capturing;
     if (vk == VK_ESCAPE) {
-        SendMessageA(hwnd, WM_CLOSE, 0, 0);
+        gHkDlg.mods[row] = gHkDlg.capPrevMods;
+        gHkDlg.vk[row] = gHkDlg.capPrevVk;
+        HotkeyDlgEndCapture(hwnd);
+        HotkeyDlgSetHint(hwnd, "Change cancelled. Click CHANGE on a row to set a hotkey.", false);
         return;
     }
     if (IsModifierVk(vk)) return;
@@ -3820,50 +4062,103 @@ void HotkeyDlgCaptureKey(HWND hwnd, UINT vk) {
     if (GetKeyState(VK_SHIFT) & 0x8000) mods |= MOD_SHIFT;
     bool isFKey = (vk >= VK_F1 && vk <= VK_F24);
     if (mods == 0 && !isFKey) {
-        gHkDlg.hint = "Please add Ctrl, Alt or Shift (only F1-F12 can be used without a modifier).";
-        InvalidateRect(hwnd, nullptr, FALSE);
+        HotkeyDlgSetHint(hwnd, "Please add Ctrl, Alt or Shift (only F1-F12 can be used without a modifier).", true);
         return;
     }
     if (vk == VK_TAB) {
-        gHkDlg.hint = "Tab cannot be used as a hotkey. Press another key combination.";
-        InvalidateRect(hwnd, nullptr, FALSE);
+        HotkeyDlgSetHint(hwnd, "Tab cannot be used as a hotkey. Press another key combination.", true);
         return;
     }
-    gHkDlg.mods = mods;
-    gHkDlg.vk = vk;
-    gHkDlg.captured = true;
-    gHkDlg.hint = "New hotkey: " + FormatHotkey(mods, vk) + ". Click SAVE to apply, or press another combination.";
-    InvalidateRect(hwnd, nullptr, FALSE);
+    for (int i = 0; i < HK_COUNT; ++i) {
+        if (i != row && gHkDlg.vk[i] != 0 && gHkDlg.vk[i] == vk && gHkDlg.mods[i] == mods) {
+            HotkeyDlgSetHint(hwnd, FormatHotkey(mods, vk) + " is already used by \"" + kHkActionName[i] +
+                             "\". Press a different combination, or Esc to cancel.", true);
+            return;
+        }
+    }
+    gHkDlg.mods[row] = mods;
+    gHkDlg.vk[row] = vk;
+    HotkeyDlgEndCapture(hwnd);
+    HotkeyDlgSetHint(hwnd, std::string(kHkActionName[row]) + " hotkey: " + FormatHotkey(mods, vk) + ". Click SAVE to apply.", false);
 }
 
 LRESULT CALLBACK HotkeyDlgButtonSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
     if (msg == WM_GETDLGCODE) {
-        return DefSubclassProc(hwnd, msg, wp, lp) | DLGC_WANTALLKEYS;
+        LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
+        if (gHkDlg.capturing >= 0) r |= DLGC_WANTALLKEYS;
+        return r;
     }
-    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && gHkDlg.capturing >= 0) {
         if (gHkDlg.hwnd) HotkeyDlgCaptureKey(gHkDlg.hwnd, static_cast<UINT>(wp));
         return 0;
     }
-    if (msg == WM_SYSCHAR || msg == WM_CHAR) return 0;
+    if ((msg == WM_SYSCHAR || msg == WM_CHAR) && gHkDlg.capturing >= 0) return 0;
     return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+int HotkeyDlgReadPct(HWND edit, int fallback) {
+    int v = 0;
+    if (ReadPctEditText(edit, v)) return std::clamp(v, 0, 100);
+    return fallback;
 }
 
 LRESULT CALLBACK HotkeyDlgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
             gHkDlg.hwnd = hwnd;
-            gHkDlg.mods = gApp.cfg.hotkeyMods;
-            gHkDlg.vk = gApp.cfg.hotkeyVk;
-            gHkDlg.captured = false;
-            gHkDlg.hint = "Press the new key combination now (e.g. Ctrl+Shift+K or F9). Esc cancels.";
+            for (int i = 0; i < HK_COUNT; ++i) {
+                gHkDlg.mods[i] = gApp.cfg.hkMods[i];
+                gHkDlg.vk[i] = gApp.cfg.hkVk[i];
+            }
+            gHkDlg.capturing = -1;
+            gHkDlg.hintWarn = false;
+            gHkDlg.hint = "Click CHANGE on a row, then press the new key combination. Esc cancels.";
             TryEnableDarkTitleBar(hwnd);
-            int y = S(196);
-            gHkDlg.btnReset = CreateOwnerBtn(hwnd, "RESET DEFAULT", IDC_HK_RESET, S(20), y, S(140), S(30));
-            gHkDlg.btnSave = CreateOwnerBtn(hwnd, "SAVE", IDC_HK_SAVE, S(246), y, S(96), S(30));
-            gHkDlg.btnCancel = CreateOwnerBtn(hwnd, "CANCEL", IDC_HK_CANCEL, S(352), y, S(96), S(30));
-            SetWindowSubclass(gHkDlg.btnReset, HotkeyDlgButtonSubclassProc, 1, 0);
-            SetWindowSubclass(gHkDlg.btnSave, HotkeyDlgButtonSubclassProc, 1, 0);
-            SetWindowSubclass(gHkDlg.btnCancel, HotkeyDlgButtonSubclassProc, 1, 0);
+            for (int i = 0; i < HK_COUNT; ++i) {
+                int y = S(52) + i * S(40);
+                gHkDlg.btnChange[i] = CreateOwnerBtn(hwnd, "CHANGE", IDC_HK_CHANGE0 + i * 2, S(366), y + S(1), S(84), S(26));
+                gHkDlg.btnClear[i] = CreateOwnerBtn(hwnd, "CLEAR", IDC_HK_CLEAR0 + i * 2, S(458), y + S(1), S(72), S(26));
+            }
+            gHkDlg.editGain = CreatePctEdit(hwnd, IDC_HK_EDIT_GAIN, S(116), S(214), S(48), S(28), gApp.cfg.customTargetGain);
+            gHkDlg.editAc = CreatePctEdit(hwnd, IDC_HK_EDIT_AC, S(292), S(214), S(48), S(28), gApp.cfg.customTargetAc);
+            MakeDarkEdit(gHkDlg.editGain, true);
+            MakeDarkEdit(gHkDlg.editAc, true);
+            gHkDlg.btnUseCurrent = CreateOwnerBtn(hwnd, "USE CURRENT", IDC_HK_USE_CURRENT, S(396), S(213), S(134), S(30));
+
+            int y = S(312);
+            gHkDlg.btnReset = CreateOwnerBtn(hwnd, "RESET DEFAULTS", IDC_HK_RESET, S(20), y, S(150), S(30));
+            gHkDlg.btnSave = CreateOwnerBtn(hwnd, "SAVE", IDC_HK_SAVE, S(326), y, S(96), S(30));
+            gHkDlg.btnCancel = CreateOwnerBtn(hwnd, "CANCEL", IDC_HK_CANCEL, S(434), y, S(96), S(30));
+
+            HWND subs[] = {gHkDlg.btnReset, gHkDlg.btnSave, gHkDlg.btnCancel, gHkDlg.btnUseCurrent,
+                           gHkDlg.btnChange[0], gHkDlg.btnChange[1], gHkDlg.btnChange[2],
+                           gHkDlg.btnClear[0], gHkDlg.btnClear[1], gHkDlg.btnClear[2],
+                           gHkDlg.editGain, gHkDlg.editAc};
+            for (HWND h : subs) SetWindowSubclass(h, HotkeyDlgButtonSubclassProc, 1, 0);
+
+            gHkDlg.tooltip = CreateWindowExA(WS_EX_TOPMOST, TOOLTIPS_CLASSA, nullptr,
+                                             WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                                             CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                                             hwnd, nullptr, GetModuleHandleA(nullptr), nullptr);
+            if (gHkDlg.tooltip) {
+                SendMessageA(gHkDlg.tooltip, TTM_SETMAXTIPWIDTH, 0, S(340));
+                SendMessageA(gHkDlg.tooltip, TTM_SETDELAYTIME, TTDT_INITIAL, 350);
+                SendMessageA(gHkDlg.tooltip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 32767);
+                const char* chTips[3] = {
+                    "Change the 0% FFB hotkey: click, then press the new combination (Ctrl/Alt/Shift + a key, or F1-F12 alone). Esc cancels.",
+                    "Change the Custom FFB hotkey: click, then press the new combination (Ctrl/Alt/Shift + a key, or F1-F12 alone). Esc cancels.",
+                    "Change the Original / Driver FFB hotkey: click, then press the new combination (Ctrl/Alt/Shift + a key, or F1-F12 alone). Esc cancels."};
+                for (int i = 0; i < HK_COUNT; ++i) {
+                    AddDialogTooltip(gHkDlg.tooltip, gHkDlg.btnChange[i], chTips[i]);
+                    AddDialogTooltip(gHkDlg.tooltip, gHkDlg.btnClear[i], "Clears this hotkey so the action has no shortcut. Click SAVE to apply.");
+                }
+                AddDialogTooltip(gHkDlg.tooltip, gHkDlg.editGain, "Custom FFB target: FFB Gain percentage (0 to 100) applied by the Custom FFB hotkey.");
+                AddDialogTooltip(gHkDlg.tooltip, gHkDlg.editAc, "Custom FFB target: Auto-Center percentage (0 to 100) applied by the Custom FFB hotkey.");
+                AddDialogTooltip(gHkDlg.tooltip, gHkDlg.btnUseCurrent, "Copies the main window's current FFB Gain and Auto-Center slider values into the Custom FFB target.");
+                AddDialogTooltip(gHkDlg.tooltip, gHkDlg.btnReset, "Resets the three hotkeys to Ctrl+Alt+0, Ctrl+Alt+C and Ctrl+Alt+R. Click SAVE to apply.");
+                AddDialogTooltip(gHkDlg.tooltip, gHkDlg.btnSave, "Saves the hotkeys and the Custom FFB target, and registers them.");
+                AddDialogTooltip(gHkDlg.tooltip, gHkDlg.btnCancel, "Closes without saving.");
+            }
             return 0;
         }
         case WM_ERASEBKGND:
@@ -3877,6 +4172,12 @@ LRESULT CALLBACK HotkeyDlgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SYSCHAR:
         case WM_CHAR:
             return 0;
+        case WM_CTLCOLOREDIT: {
+            HDC hdc = reinterpret_cast<HDC>(wp);
+            SetTextColor(hdc, kColCyan);
+            SetBkColor(hdc, RGB(14, 17, 23));
+            return reinterpret_cast<LRESULT>(gApp.brushPctBg);
+        }
         case WM_DRAWITEM: {
             auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
             if (dis->CtlType == ODT_BUTTON) { DrawOwnerButton(dis); return TRUE; }
@@ -3898,34 +4199,56 @@ LRESULT CALLBACK HotkeyDlgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             FillRect(hdc, &topBar, rb);
             DeleteObject(rb);
 
-            RECT card{S(16), S(16), W - S(16), S(180)};
-            FillRoundedRect(hdc, card, S(10), kColCard, kColCardBorder, S(1));
-            RECT pip{S(30), S(28), S(33), S(39)};
-            HBRUSH pb = CreateSolidBrush(kColRed);
-            FillRect(hdc, &pip, pb);
-            DeleteObject(pb);
-
+            auto cardTitle = [&](RECT card, const char* title) {
+                FillRoundedRect(hdc, card, S(10), kColCard, kColCardBorder, S(1));
+                RECT pip{card.left + S(14), card.top + S(12), card.left + S(17), card.top + S(23)};
+                HBRUSH pb = CreateSolidBrush(kColRed);
+                FillRect(hdc, &pip, pb);
+                DeleteObject(pb);
+                SelectObject(hdc, gApp.fontSection);
+                SetTextColor(hdc, kColTextSilver);
+                TextOutA(hdc, card.left + S(24), card.top + S(10), title, static_cast<int>(std::strlen(title)));
+            };
             SetBkMode(hdc, TRANSPARENT);
             HGDIOBJ oldFont = SelectObject(hdc, gApp.fontSection);
-            SetTextColor(hdc, kColTextSilver);
-            TextOutA(hdc, S(40), S(26), "SET GLOBAL HOTKEY", 17);
 
+            RECT card1{S(16), S(14), W - S(16), S(180)};
+            cardTitle(card1, "GLOBAL HOTKEYS");
+            for (int i = 0; i < HK_COUNT; ++i) {
+                int y = S(52) + i * S(40);
+                SelectObject(hdc, gApp.fontUi);
+                SetTextColor(hdc, kColTextPrimary);
+                RECT lr{S(32), y, S(200), y + S(28)};
+                DrawTextA(hdc, kHkActionName[i], -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+                RECT chip{S(210), y + S(1), S(354), y + S(27)};
+                bool cap = (gHkDlg.capturing == i);
+                bool none = (gHkDlg.vk[i] == 0);
+                FillRoundedRect(hdc, chip, S(6), RGB(14, 17, 23), cap ? kColRed : kColBtnBorder, S(1));
+                std::string text = cap ? "Press keys..." : (none ? "Not set" : FormatHotkey(gHkDlg.mods[i], gHkDlg.vk[i]));
+                SelectObject(hdc, gApp.fontUiBold);
+                SetTextColor(hdc, cap ? kColRed : (none ? kColTextMuted : kColCyan));
+                DrawTextA(hdc, text.c_str(), -1, &chip, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            }
+
+            RECT card2{S(16), S(190), W - S(16), S(258)};
+            cardTitle(card2, "CUSTOM FFB TARGET");
             SelectObject(hdc, gApp.fontUi);
             SetTextColor(hdc, kColTextSilver);
-            std::string cur = "Current hotkey: " + CurrentHotkeyText();
-            RECT rc1{S(30), S(50), W - S(30), S(70)};
-            DrawTextA(hdc, cur.c_str(), -1, &rc1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-            RECT box{S(30), S(78), W - S(30), S(128)};
-            FillRoundedRect(hdc, box, S(8), RGB(14, 17, 23), gHkDlg.captured ? kColGreen : kColCyan, S(1));
-            std::string combo = FormatHotkey(gHkDlg.mods, gHkDlg.vk);
-            SelectObject(hdc, gApp.fontTitle);
-            SetTextColor(hdc, gHkDlg.captured ? kColGreen : kColCyan);
-            DrawTextA(hdc, combo.c_str(), -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            RECT g1{S(32), S(214), S(112), S(242)};
+            DrawTextA(hdc, "FFB Gain", -1, &g1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            RECT a1{S(206), S(214), S(288), S(242)};
+            DrawTextA(hdc, "Auto-Center", -1, &a1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(hdc, gApp.fontUiBold);
+            SetTextColor(hdc, kColCyan);
+            RECT p1{S(170), S(214), S(186), S(242)};
+            DrawTextA(hdc, "%", -1, &p1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            RECT p2{S(346), S(214), S(362), S(242)};
+            DrawTextA(hdc, "%", -1, &p2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
             SelectObject(hdc, gApp.fontSmall);
-            SetTextColor(hdc, kColTextMuted);
-            RECT rh{S(30), S(136), W - S(30), S(172)};
+            SetTextColor(hdc, gHkDlg.hintWarn ? kColAmber : kColTextMuted);
+            RECT rh{S(24), S(266), W - S(24), S(306)};
             DrawTextA(hdc, gHkDlg.hint.c_str(), -1, &rh, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
 
             SelectObject(hdc, oldFont);
@@ -3938,14 +4261,49 @@ LRESULT CALLBACK HotkeyDlgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_COMMAND: {
             int id = LOWORD(wp);
-            if (HIWORD(wp) == BN_CLICKED) {
+            int code = HIWORD(wp);
+            if ((id == IDC_HK_EDIT_GAIN || id == IDC_HK_EDIT_AC) && code == EN_KILLFOCUS) {
+                HWND e = reinterpret_cast<HWND>(lp);
+                int v = 0;
+                if (ReadPctEditText(e, v) && (v < 0 || v > 100)) SetPctEditText(e, std::clamp(v, 0, 100));
+                return 0;
+            }
+            if (code == BN_CLICKED) {
+                for (int i = 0; i < HK_COUNT; ++i) {
+                    if (id == IDC_HK_CHANGE0 + i * 2) {
+                        if (gHkDlg.capturing >= 0 && gHkDlg.capturing != i) {
+                            int prev = gHkDlg.capturing;
+                            gHkDlg.mods[prev] = gHkDlg.capPrevMods;
+                            gHkDlg.vk[prev] = gHkDlg.capPrevVk;
+                        }
+                        gHkDlg.capturing = i;
+                        gHkDlg.capPrevMods = gHkDlg.mods[i];
+                        gHkDlg.capPrevVk = gHkDlg.vk[i];
+                        SetFocus(hwnd);
+                        HotkeyDlgSetHint(hwnd, std::string("Press the new combination for \"") + kHkActionName[i] + "\" (e.g. Ctrl+Shift+K or F9). Esc cancels.", false);
+                        return 0;
+                    }
+                    if (id == IDC_HK_CLEAR0 + i * 2) {
+                        if (gHkDlg.capturing == i) gHkDlg.capturing = -1;
+                        gHkDlg.vk[i] = 0;
+                        HotkeyDlgSetHint(hwnd, std::string(kHkActionName[i]) + " hotkey cleared. Click SAVE to apply.", false);
+                        return 0;
+                    }
+                }
+                if (id == IDC_HK_USE_CURRENT) {
+                    SetPctEditText(gHkDlg.editGain, gApp.cfg.customGain);
+                    SetPctEditText(gHkDlg.editAc, gApp.cfg.customAutocenter);
+                    HotkeyDlgSetHint(hwnd, "Custom FFB target set to the current slider values (" +
+                                     std::to_string(gApp.cfg.customGain) + "% / " + std::to_string(gApp.cfg.customAutocenter) + "%). Click SAVE to apply.", false);
+                    return 0;
+                }
                 if (id == IDC_HK_RESET) {
-                    gHkDlg.mods = MOD_CONTROL | MOD_ALT;
-                    gHkDlg.vk = 'F';
-                    gHkDlg.captured = true;
-                    gHkDlg.hint = "Reset to default: Ctrl+Alt+F. Click SAVE to apply.";
-                    SetFocus(hwnd);
-                    InvalidateRect(hwnd, nullptr, FALSE);
+                    gHkDlg.capturing = -1;
+                    for (int i = 0; i < HK_COUNT; ++i) {
+                        gHkDlg.mods[i] = MOD_CONTROL | MOD_ALT;
+                        gHkDlg.vk[i] = kHkDefaultVk[i];
+                    }
+                    HotkeyDlgSetHint(hwnd, "Reset to defaults: Ctrl+Alt+0, Ctrl+Alt+C, Ctrl+Alt+R. Click SAVE to apply.", false);
                     return 0;
                 }
                 if (id == IDC_HK_CANCEL) {
@@ -3953,37 +4311,57 @@ LRESULT CALLBACK HotkeyDlgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 }
                 if (id == IDC_HK_SAVE) {
-                    UINT oldMods = gApp.cfg.hotkeyMods;
-                    UINT oldVk = gApp.cfg.hotkeyVk;
-                    gApp.cfg.hotkeyMods = gHkDlg.mods;
-                    gApp.cfg.hotkeyVk = gHkDlg.vk;
-                    std::string newText = CurrentHotkeyText();
-                    bool failed = false;
-                    if (gApp.cfg.hotkeyEnabled) {
-                        ApplyHotkeySetting(gApp.hwnd, false);
-                        if (!gApp.hotkeyRegistered) {
-                            failed = true;
-                            // Revert to the previous combination and restore registration state.
-                            gApp.cfg.hotkeyMods = oldMods;
-                            gApp.cfg.hotkeyVk = oldVk;
-                            gApp.cfg.hotkeyEnabled = true;
-                            ApplyHotkeySetting(gApp.hwnd, false);
+                    if (gHkDlg.capturing >= 0) {
+                        HotkeyDlgSetHint(hwnd, "Finish the hotkey change first: press a combination, or Esc to cancel.", true);
+                        return 0;
+                    }
+                    for (int i = 0; i < HK_COUNT; ++i) {
+                        for (int j = i + 1; j < HK_COUNT; ++j) {
+                            if (gHkDlg.vk[i] != 0 && gHkDlg.vk[i] == gHkDlg.vk[j] && gHkDlg.mods[i] == gHkDlg.mods[j]) {
+                                HotkeyDlgSetHint(hwnd, std::string("\"") + kHkActionName[i] + "\" and \"" + kHkActionName[j] +
+                                                 "\" share " + FormatHotkey(gHkDlg.mods[i], gHkDlg.vk[i]) + ". Give each action its own combination.", true);
+                                return 0;
+                            }
                         }
                     }
-                    if (failed) {
-                        AppendLog("[!] Hotkey " + newText + " could not be registered (already in use by another app). Kept " + CurrentHotkeyText() + ".");
-                        std::string m = "The hotkey " + newText + " could not be registered.\nIt is probably already in use by another app.\n\nYour previous hotkey (" + CurrentHotkeyText() + ") was kept.";
-                        MessageBoxA(hwnd, m.c_str(), "TM FFB ZERO - Set Global Hotkey", MB_OK | MB_ICONWARNING);
-                        gHkDlg.hint = "That combination is in use by another app. Press a different combination.";
-                        gHkDlg.mods = gApp.cfg.hotkeyMods;
-                        gHkDlg.vk = gApp.cfg.hotkeyVk;
-                        gHkDlg.captured = false;
-                        InvalidateRect(hwnd, nullptr, FALSE);
-                        return 0;
+                    UINT oldMods[3], oldVk[3];
+                    for (int i = 0; i < HK_COUNT; ++i) {
+                        oldMods[i] = gApp.cfg.hkMods[i];
+                        oldVk[i] = gApp.cfg.hkVk[i];
+                        gApp.cfg.hkMods[i] = gHkDlg.mods[i];
+                        gApp.cfg.hkVk[i] = gHkDlg.vk[i];
+                    }
+                    gApp.cfg.customTargetGain = HotkeyDlgReadPct(gHkDlg.editGain, gApp.cfg.customTargetGain);
+                    gApp.cfg.customTargetAc = HotkeyDlgReadPct(gHkDlg.editAc, gApp.cfg.customTargetAc);
+                    ApplyHotkeySetting(gApp.hwnd, false);
+                    std::string failed;
+                    if (gApp.cfg.hotkeyEnabled) {
+                        for (int i = 0; i < HK_COUNT; ++i) {
+                            bool changed = oldMods[i] != gApp.cfg.hkMods[i] || oldVk[i] != gApp.cfg.hkVk[i];
+                            if (changed && gApp.cfg.hkVk[i] != 0 && !gApp.hkRegistered[i]) {
+                                failed += (failed.empty() ? "" : ", ") + std::string(kHkActionName[i]) + " = " + ActionHotkeyText(i);
+                                gApp.cfg.hkMods[i] = oldMods[i];
+                                gApp.cfg.hkVk[i] = oldVk[i];
+                            }
+                        }
+                        if (!failed.empty()) ApplyHotkeySetting(gApp.hwnd, false);
                     }
                     SaveConfig();
                     UpdateHotkeyCheckboxLabel();
-                    AppendLog("Global hotkey set to " + newText + (gApp.cfg.hotkeyEnabled ? "." : " (hotkey is currently disabled; enable the Hotkey checkbox to use it)."));
+                    RefreshHotkeyTooltip();
+                    if (!failed.empty()) {
+                        AppendLog("[!] Hotkey(s) could not be registered (already in use by another app): " + failed + ". Previous combination(s) kept.");
+                        for (int i = 0; i < HK_COUNT; ++i) {
+                            gHkDlg.mods[i] = gApp.cfg.hkMods[i];
+                            gHkDlg.vk[i] = gApp.cfg.hkVk[i];
+                        }
+                        HotkeyDlgSetHint(hwnd, "Could not register: " + failed + " (probably used by another app). Previous combination(s) kept.", true);
+                        return 0;
+                    }
+                    std::string summary;
+                    for (int i = 0; i < HK_COUNT; ++i) summary += (i ? ", " : "") + std::string(kHkActionName[i]) + " = " + ActionHotkeyText(i);
+                    AppendLog("Global hotkeys saved: " + summary + ". Custom FFB target: " + CustomTargetText() +
+                              (gApp.cfg.hotkeyEnabled ? "." : " (hotkeys are currently disabled; enable the Hotkeys checkbox to use them)."));
                     SendMessageA(hwnd, WM_CLOSE, 0, 0);
                     return 0;
                 }
@@ -3995,6 +4373,7 @@ LRESULT CALLBACK HotkeyDlgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetForegroundWindow(gApp.hwnd);
             DestroyWindow(hwnd);
             gHkDlg = {};
+            ApplyHotkeySetting(gApp.hwnd, false);
             return 0;
     }
     return DefWindowProcA(hwnd, msg, wp, lp);
@@ -4014,7 +4393,7 @@ void OpenHotkeyDialog(HWND parent) {
         if (RegisterClassExA(&wc)) registered = true;
     }
     DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-    RECT rc{0, 0, S(468), S(246)};
+    RECT rc{0, 0, S(550), S(360)};
     AdjustWindowRectEx(&rc, style, FALSE, 0);
     int w = rc.right - rc.left;
     int h = rc.bottom - rc.top;
@@ -4022,9 +4401,18 @@ void OpenHotkeyDialog(HWND parent) {
     GetWindowRect(parent, &pr);
     int x = pr.left + ((pr.right - pr.left) - w) / 2;
     int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    // Suspend the global hotkeys while the dialog is open, so pressing an existing
+    // combination during key capture reaches the dialog (conflict detection) instead
+    // of triggering the action. Re-registered in WM_CLOSE.
+    for (int i = 0; i < HK_COUNT; ++i) {
+        if (gApp.hkRegistered[i]) {
+            UnregisterHotKey(parent, kHkIds[i]);
+            gApp.hkRegistered[i] = false;
+        }
+    }
     EnableWindow(parent, FALSE);
     HWND dlg = CreateWindowExA(
-        WS_EX_DLGMODALFRAME, cls, "Set Global Hotkey",
+        WS_EX_DLGMODALFRAME, cls, "Configure Global Hotkeys",
         style, x, y, w, h, parent, nullptr, GetModuleHandleA(nullptr), nullptr);
     if (!dlg) {
         EnableWindow(parent, TRUE);
@@ -4182,8 +4570,8 @@ void CreateChildControls(HWND hwnd) {
     gApp.chkTray = CreateOwnerBtn(hwnd, "Minimize to tray", IDC_CHK_TRAY, innerX, row1Y, S(220), rowH);
     gApp.chkStartWin = CreateOwnerBtn(hwnd, "Start with Windows", IDC_CHK_START_WIN, col2X, row1Y, S(190), rowH);
     gApp.startWithWindows = ReadStartWithWindows();
-    gApp.chkHotkey = CreateOwnerBtn(hwnd, "Hotkey", IDC_CHK_HOTKEY, innerX, row2Y, S(74), rowH);
-    gApp.btnHotkeySet = CreateOwnerBtn(hwnd, "CHANGE...", IDC_BTN_HOTKEY_SET, innerX + S(160), row2Y + S(2), S(kChangeBtnW), S(24));
+    gApp.chkHotkey = CreateOwnerBtn(hwnd, "Hotkeys", IDC_CHK_HOTKEY, innerX, row2Y, S(88), rowH);
+    gApp.btnHotkeySet = CreateOwnerBtn(hwnd, "HOTKEYS...", IDC_BTN_HOTKEY_SET, innerX + S(160), row2Y + S(2), S(kChangeBtnW), S(24));
     UpdateHotkeyCheckboxLabel();
     gApp.chkAutoApply = CreateOwnerBtn(hwnd, "Auto-apply on start/plug", IDC_CHK_AUTO_APPLY, col2X, row2Y, S(190), rowH);
     gApp.btnProfiles = CreateOwnerBtn(
@@ -4221,10 +4609,19 @@ void ShowTrayContextMenu(HWND hwnd) {
     if (!menu) return;
     bool visible = IsWindowVisible(hwnd) != FALSE;
     AppendMenuA(menu, MF_STRING, IDM_TRAY_SHOW, visible ? "Hide Window" : "Show TM FFB ZERO");
+    auto trayLabel = [&](const char* base, int i) {
+        std::string t = base;
+        if (i == HK_CUSTOM) t += " (" + CustomTargetText() + ")";
+        if (gApp.cfg.hkVk[i] != 0) t += "\t" + ActionHotkeyText(i);
+        return t;
+    };
     {
-        std::string t = std::string((gApp.ffbCurrentlyKilled || gApp.heldDev) ? "Restore Normal FFB (100%)" : "Kill FFB (0%)");
-        if (gApp.cfg.hotkeyEnabled && gApp.hotkeyRegistered) t += "\t" + CurrentHotkeyText();
-        AppendMenuA(menu, MF_STRING, IDM_TRAY_TOGGLE, t.c_str());
+        std::string t0 = trayLabel("0% FFB", HK_ZERO);
+        std::string t1 = trayLabel("Custom FFB", HK_CUSTOM);
+        std::string t2 = trayLabel("Original / Driver FFB", HK_ORIGINAL);
+        AppendMenuA(menu, MF_STRING, IDM_TRAY_HK_ZERO, t0.c_str());
+        AppendMenuA(menu, MF_STRING, IDM_TRAY_HK_CUSTOM, t1.c_str());
+        AppendMenuA(menu, MF_STRING, IDM_TRAY_HK_ORIGINAL, t2.c_str());
     }
     AppendMenuA(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuA(menu, MF_STRING, IDM_TRAY_EXIT, "Exit");
@@ -4368,9 +4765,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_HOTKEY:
-            if (wp == kHotkeyToggleId) {
-                ActionToggleFfbShortcut(("HOTKEY " + CurrentHotkeyText()).c_str());
-                return 0;
+            for (int i = 0; i < HK_COUNT; ++i) {
+                if (static_cast<int>(wp) == kHkIds[i]) {
+                    std::string src = "HOTKEY " + ActionHotkeyText(i);
+                    RunHotkeyAction(i, src.c_str());
+                    return 0;
+                }
             }
             break;
 
@@ -4400,6 +4800,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (wp == IDT_GAME_WATCHER) {
                 PollGameWatcher();
+                return 0;
+            }
+            if (wp == IDT_HK_BALLOON_CLEANUP) {
+                KillTimer(hwnd, IDT_HK_BALLOON_CLEANUP);
+                if (gApp.trayAdded && IsWindowVisible(hwnd)) RemoveTrayIcon(hwnd);
                 return 0;
             }
             if (wp == IDT_DEVICE_DEBOUNCE) {
@@ -4457,6 +4862,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (id == IDM_TRAY_TOGGLE) {
                 ActionToggleFfbShortcut("TRAY MENU");
+                return 0;
+            }
+            if (id == IDM_TRAY_HK_ZERO || id == IDM_TRAY_HK_CUSTOM || id == IDM_TRAY_HK_ORIGINAL) {
+                RunHotkeyAction(id == IDM_TRAY_HK_ZERO ? HK_ZERO : (id == IDM_TRAY_HK_CUSTOM ? HK_CUSTOM : HK_ORIGINAL), "TRAY MENU");
                 return 0;
             }
             if (id == IDM_TRAY_EXIT) {
@@ -4552,6 +4961,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (gApp.hotkeyRegistered) {
                 UnregisterHotKey(hwnd, kHotkeyToggleId);
                 gApp.hotkeyRegistered = false;
+            }
+            for (int i = 0; i < HK_COUNT; ++i) {
+                if (gApp.hkRegistered[i]) {
+                    UnregisterHotKey(hwnd, kHkIds[i]);
+                    gApp.hkRegistered[i] = false;
+                }
             }
             if (gApp.hDevNotify) {
                 UnregisterDeviceNotification(gApp.hDevNotify);

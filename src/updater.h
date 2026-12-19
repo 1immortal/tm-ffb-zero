@@ -11,12 +11,12 @@
 
 namespace tmupdate {
 
-constexpr const wchar_t* kUpdateUserAgent = L"TM-FFB-Zero/2.3.2";
+constexpr const wchar_t* kUpdateUserAgent = L"TM-FFB-Zero/2.4.0";
 constexpr const wchar_t* kReleasesPage = L"https://github.com/1immortal/tm-ffb-zero/releases";
 
 struct ReleaseInfo {
-    std::string tag;       // e.g. "v2.3.2"
-    std::string version;   // e.g. "2.3.2"
+    std::string tag;       // e.g. "v2.4.0"
+    std::string version;   // e.g. "2.4.0"
     std::string htmlUrl;
     std::string body;
     std::string exeUrl;    // asset named exactly "TM-FFB-Zero.exe"
