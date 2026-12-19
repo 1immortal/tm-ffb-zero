@@ -1,4 +1,4 @@
-// TM FFB ZERO v2.3.0 \x97 Unofficial Force Feedback Killswitch for Thrustmaster Wheels
+// TM FFB ZERO v2.3.1 \x97 Unofficial Force Feedback Killswitch for Thrustmaster Wheels
 // UNOFFICIAL COMMUNITY TOOL \x97 Not affiliated with, endorsed by, or connected to
 // Thrustmaster (Guillemot Corporation).
 //
@@ -40,7 +40,7 @@ namespace {
 
 constexpr uint16_t kVidThrustmaster = 0x044F;
 constexpr int kAppIconId = 101;
-constexpr const char* kAppVersion = "v2.3.0";
+constexpr const char* kAppVersion = "v2.3.1";
 using tmscanner::GamePreset;
 
 constexpr UINT WM_TRAYICON = WM_APP + 1;
@@ -236,6 +236,7 @@ struct AppState {
     HWND chkTray = nullptr;
     HWND chkHotkey = nullptr;
     HWND btnHotkeySet = nullptr;
+    int hotkeyChipW = 0;
     HWND chkAutoApply = nullptr;
     HWND chkStartWin = nullptr;
     bool startWithWindows = false;
@@ -1601,23 +1602,45 @@ std::string CurrentHotkeyText() {
     return FormatHotkey(gApp.cfg.hotkeyMods, gApp.cfg.hotkeyVk);
 }
 
+// AUTOMATION & STARTUP row 2: [Hotkey] [key chip] [CHANGE...]  ... gap ... [Auto-apply...]
+// Column 2 starts at innerX + kAutoCol2Offset. The chip shrinks (text ellipsized) if a long
+// hotkey would push CHANGE... closer than kAutoClusterGap to column 2.
+constexpr int kAutoCol2Offset = 292;
+constexpr int kAutoClusterGap = 20;
+constexpr int kChangeBtnW = 86;
+
+int HotkeyChipWidthFor(const std::string& text) {
+    HWND ref = gApp.hwnd;
+    HDC hdc = GetDC(ref);
+    HGDIOBJ old = SelectObject(hdc, gApp.fontUiBold);
+    SIZE sz{};
+    GetTextExtentPoint32A(hdc, text.c_str(), static_cast<int>(text.size()), &sz);
+    SelectObject(hdc, old);
+    ReleaseDC(ref, hdc);
+    return sz.cx + S(18);
+}
+
+void LayoutHotkeyCluster() {
+    if (!gApp.btnHotkeySet || !gApp.hwnd) return;
+    int innerX = S(16) + S(14);
+    int chipX = innerX + S(76);
+    int col2X = innerX + S(kAutoCol2Offset);
+    int maxChangeRight = col2X - S(kAutoClusterGap);
+    int chipW = HotkeyChipWidthFor(CurrentHotkeyText());
+    int maxChipW = maxChangeRight - S(kChangeBtnW) - S(8) - chipX;
+    if (chipW > maxChipW) chipW = std::max(maxChipW, S(30));
+    gApp.hotkeyChipW = chipW;
+    int changeX = chipX + chipW + S(8);
+    SetWindowPos(gApp.btnHotkeySet, nullptr, changeX, S(526), S(kChangeBtnW), S(24), SWP_NOZORDER | SWP_NOACTIVATE);
+    InvalidateRect(gApp.hwnd, nullptr, FALSE);
+}
+
 void UpdateHotkeyCheckboxLabel() {
     if (!gApp.chkHotkey) return;
     std::string t = "Hotkey";
     SetWindowTextA(gApp.chkHotkey, t.c_str());
     if (gApp.hwnd) InvalidateRect(gApp.hwnd, nullptr, FALSE);
-    // Keep CHANGE... right after the key chip, whose width depends on the saved hotkey text.
-    if (gApp.btnHotkeySet && gApp.hwnd) {
-        HDC hdc = GetDC(gApp.hwnd);
-        HGDIOBJ old = SelectObject(hdc, gApp.fontUiBold);
-        std::string hk = CurrentHotkeyText();
-        SIZE sz{};
-        GetTextExtentPoint32A(hdc, hk.c_str(), static_cast<int>(hk.size()), &sz);
-        SelectObject(hdc, old);
-        ReleaseDC(gApp.hwnd, hdc);
-        int changeX = S(16) + S(14) + S(76) + sz.cx + S(18) + S(8);
-        SetWindowPos(gApp.btnHotkeySet, nullptr, changeX, S(526), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-    }
+    LayoutHotkeyCluster();
     InvalidateRect(gApp.chkHotkey, nullptr, FALSE);
 }
 
@@ -1791,18 +1814,17 @@ void SyncStartWithWindows(bool logChange) {
 
 constexpr COLORREF kColInputBg = RGB(11, 13, 17);
 
-void DrawInputFrame(HDC hdc, RECT rc, bool focused, COLORREF fill) {
-    FillRoundedRect(hdc, rc, S(6), fill, focused ? kColRed : kColBtnBorder, S(1));
-}
-
-// Draws a 1px dark frame on the parent around a borderless child control.
-void DrawChildFrame(HWND parent, HDC hdc, HWND child, int inflate, COLORREF fill) {
+// Strokes a 1px border on the parent strictly OUTSIDE a borderless child control.
+// Never fills, so it can never cover the child's own content even without WS_CLIPCHILDREN.
+void DrawChildFrame(HWND parent, HDC hdc, HWND child, int inflate) {
     if (!child || !IsWindowVisible(child)) return;
     RECT rc{};
     GetWindowRect(child, &rc);
     MapWindowPoints(nullptr, parent, reinterpret_cast<POINT*>(&rc), 2);
     InflateRect(&rc, S(inflate), S(inflate));
-    DrawInputFrame(hdc, rc, GetFocus() == child, fill);
+    HBRUSH br = CreateSolidBrush(GetFocus() == child ? kColRed : kColBtnBorder);
+    FrameRect(hdc, &rc, br);
+    DeleteObject(br);
 }
 
 LRESULT CALLBACK DarkEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
@@ -1820,9 +1842,19 @@ LRESULT CALLBACK DarkEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                 RECT wr{};
                 GetWindowRect(hwnd, &wr);
                 OffsetRect(&wr, -wr.left, -wr.top);
+                // Window DC covers the client area too. On real Windows nothing clips
+                // WM_NCPAINT to the non-client border, so exclude the client rect;
+                // otherwise the frame fill erases the edit text on every frame redraw.
+                RECT cr{};
+                GetClientRect(hwnd, &cr);
+                MapWindowPoints(hwnd, nullptr, reinterpret_cast<POINT*>(&cr), 2);
+                OffsetRect(&cr, -wr.left, -wr.top);
+                int saved = SaveDC(hdc);
+                ExcludeClipRect(hdc, cr.left, cr.top, cr.right, cr.bottom);
                 bool pct = (GetWindowLongPtrA(hwnd, GWL_STYLE) & ES_CENTER) != 0;
                 FillRoundedRect(hdc, wr, S(6), pct ? RGB(14, 17, 23) : kColInputBg,
                                 GetFocus() == hwnd ? kColRed : kColBtnBorder, S(1));
+                RestoreDC(hdc, saved);
                 ReleaseDC(hwnd, hdc);
             }
             return 0;
@@ -2038,6 +2070,7 @@ void DrawHotkeyChip(HDC hdc, int x, int y, int h, int* outRight) {
     SIZE sz{};
     GetTextExtentPoint32A(hdc, text.c_str(), static_cast<int>(text.size()), &sz);
     int w = sz.cx + S(18);
+    if (gApp.hotkeyChipW > 0 && gApp.hotkeyChipW < w) w = gApp.hotkeyChipW;
     RECT chip{x, y + (h - S(24)) / 2, x + w, y + (h - S(24)) / 2 + S(24)};
     FillRoundedRect(hdc, chip, S(6), kColInputBg, kColBtnBorder, S(1));
     // subtle bottom edge for a keycap feel
@@ -2047,7 +2080,10 @@ void DrawHotkeyChip(HDC hdc, int x, int y, int h, int* outRight) {
     DeleteObject(lb);
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, gApp.cfg.hotkeyEnabled ? kColTextPrimary : kColTextMuted);
-    DrawTextA(hdc, text.c_str(), -1, &chip, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    RECT tr = chip;
+    tr.left += S(4);
+    tr.right -= S(4);
+    DrawTextA(hdc, text.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     SelectObject(hdc, old);
     if (outRight) *outRight = chip.right;
 }
@@ -2905,7 +2941,7 @@ void PaintMainWindow(HWND hwnd, HDC hdcScreen) {
 
         SelectObject(hdc, gApp.fontUiBold);
         SetTextColor(hdc, kColCyan);
-        int pctX = pad + cardW - S(198) + S(44) + S(4);
+        int pctX = pad + cardW - S(206) + S(44) + S(4);
         RECT v1{pctX, S(382), pctX + S(14), S(410)};
         RECT v2{pctX, S(416), pctX + S(14), S(444)};
         DrawTextA(hdc, "%", -1, &v1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -3480,7 +3516,7 @@ LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DrawTextA(hdc, "%", -1, &va, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
             // Dark 1px frame around the borderless preset list
-            DrawChildFrame(hwnd, hdc, gProfDlg.list, 1, kColInputBg);
+            DrawChildFrame(hwnd, hdc, gProfDlg.list, 1);
 
             // Status banner at bottom
             RECT sb{pad, H - S(34), pad + cardW, H - S(10)};
@@ -4100,7 +4136,7 @@ void CreateChildControls(HWND hwnd) {
     int sliderX = pad + S(104);
     int applyW = S(132);
     int pctW = S(44);
-    int pctEditX = pad + cardW - S(198);
+    int pctEditX = pad + cardW - S(206);
     int sliderW = pctEditX - S(10) - sliderX;
 
     gApp.sliderGain = CreateWindowExA(
@@ -4137,28 +4173,17 @@ void CreateChildControls(HWND hwnd) {
 
     // Card 4: Automation & Startup - 2x2 toggle grid + Game Profiles
     int profW = S(150);
-    int col2X = innerX + S(236);
+    int col2X = innerX + S(kAutoCol2Offset);
     int row1Y = S(492);
     int row2Y = S(524);
     int rowH = S(28);
     gApp.chkTray = CreateOwnerBtn(hwnd, "Minimize to tray", IDC_CHK_TRAY, innerX, row1Y, S(220), rowH);
-    gApp.chkStartWin = CreateOwnerBtn(hwnd, "Start with Windows", IDC_CHK_START_WIN, col2X, row1Y, S(200), rowH);
+    gApp.chkStartWin = CreateOwnerBtn(hwnd, "Start with Windows", IDC_CHK_START_WIN, col2X, row1Y, S(190), rowH);
     gApp.startWithWindows = ReadStartWithWindows();
     gApp.chkHotkey = CreateOwnerBtn(hwnd, "Hotkey", IDC_CHK_HOTKEY, innerX, row2Y, S(74), rowH);
+    gApp.btnHotkeySet = CreateOwnerBtn(hwnd, "CHANGE...", IDC_BTN_HOTKEY_SET, innerX + S(160), row2Y + S(2), S(kChangeBtnW), S(24));
     UpdateHotkeyCheckboxLabel();
-    {
-        HDC hdc = GetDC(hwnd);
-        HGDIOBJ old = SelectObject(hdc, gApp.fontUiBold);
-        std::string hk = CurrentHotkeyText();
-        SIZE sz{};
-        GetTextExtentPoint32A(hdc, hk.c_str(), static_cast<int>(hk.size()), &sz);
-        SelectObject(hdc, old);
-        ReleaseDC(hwnd, hdc);
-        int chipW = sz.cx + S(18);
-        int changeX = innerX + S(76) + chipW + S(8);
-        gApp.btnHotkeySet = CreateOwnerBtn(hwnd, "CHANGE...", IDC_BTN_HOTKEY_SET, changeX, row2Y + S(2), S(78), S(24));
-    }
-    gApp.chkAutoApply = CreateOwnerBtn(hwnd, "Auto-apply on start/plug", IDC_CHK_AUTO_APPLY, col2X, row2Y, S(200), rowH);
+    gApp.chkAutoApply = CreateOwnerBtn(hwnd, "Auto-apply on start/plug", IDC_CHK_AUTO_APPLY, col2X, row2Y, S(190), rowH);
     gApp.btnProfiles = CreateOwnerBtn(
         hwnd, "GAME PROFILES...", IDC_BTN_PROFILES,
         innerX + innerW - profW, row1Y + (row2Y + rowH - row1Y - S(30)) / 2, profW, S(30));

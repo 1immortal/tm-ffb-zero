@@ -6,8 +6,8 @@ IDI_APPICON ICON "../assets/icon.ico"
 1 RT_MANIFEST "app.manifest"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 2,3,0,0
-PRODUCTVERSION 2,3,0,0
+FILEVERSION 2,3,1,0
+PRODUCTVERSION 2,3,1,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS VOS_NT_WINDOWS32
@@ -20,12 +20,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Unofficial Community Project (Not affiliated with Thrustmaster)"
             VALUE "FileDescription", "TM FFB ZERO - Unofficial Force Feedback Killswitch for Thrustmaster Wheels"
-            VALUE "FileVersion", "2.3.0.0"
+            VALUE "FileVersion", "2.3.1.0"
             VALUE "InternalName", "TM-FFB-Zero"
             VALUE "LegalCopyright", "MIT License - Unofficial Community Tool"
             VALUE "OriginalFilename", "TM-FFB-Zero.exe"
             VALUE "ProductName", "TM FFB ZERO"
-            VALUE "ProductVersion", "2.3.0.0"
+            VALUE "ProductVersion", "2.3.1.0"
         END
     END
     BLOCK "VarFileInfo"
