@@ -1,4 +1,4 @@
-// TM FFB ZERO v2.2.1 \x97 Unofficial Force Feedback Killswitch for Thrustmaster Wheels
+// TM FFB ZERO v2.3.0 \x97 Unofficial Force Feedback Killswitch for Thrustmaster Wheels
 // UNOFFICIAL COMMUNITY TOOL \x97 Not affiliated with, endorsed by, or connected to
 // Thrustmaster (Guillemot Corporation).
 //
@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -39,7 +40,7 @@ namespace {
 
 constexpr uint16_t kVidThrustmaster = 0x044F;
 constexpr int kAppIconId = 101;
-constexpr const char* kAppVersion = "v2.2.3";
+constexpr const char* kAppVersion = "v2.3.0";
 using tmscanner::GamePreset;
 
 constexpr UINT WM_TRAYICON = WM_APP + 1;
@@ -79,6 +80,7 @@ enum ControlId : int {
     IDC_EDIT_GAIN_PCT     = 1019,
     IDC_EDIT_AC_PCT       = 1020,
     IDC_BTN_HOTKEY_SET    = 1021,
+    IDC_CHK_START_WIN     = 1022,
 };
 
 // Tray Menu IDs
@@ -235,6 +237,8 @@ struct AppState {
     HWND chkHotkey = nullptr;
     HWND btnHotkeySet = nullptr;
     HWND chkAutoApply = nullptr;
+    HWND chkStartWin = nullptr;
+    bool startWithWindows = false;
     HWND btnProfiles = nullptr;
     HWND btnClear = nullptr;
     HWND btnCheckUpdates = nullptr;
@@ -1599,8 +1603,21 @@ std::string CurrentHotkeyText() {
 
 void UpdateHotkeyCheckboxLabel() {
     if (!gApp.chkHotkey) return;
-    std::string t = "Hotkey (" + CurrentHotkeyText() + ")";
+    std::string t = "Hotkey";
     SetWindowTextA(gApp.chkHotkey, t.c_str());
+    if (gApp.hwnd) InvalidateRect(gApp.hwnd, nullptr, FALSE);
+    // Keep CHANGE... right after the key chip, whose width depends on the saved hotkey text.
+    if (gApp.btnHotkeySet && gApp.hwnd) {
+        HDC hdc = GetDC(gApp.hwnd);
+        HGDIOBJ old = SelectObject(hdc, gApp.fontUiBold);
+        std::string hk = CurrentHotkeyText();
+        SIZE sz{};
+        GetTextExtentPoint32A(hdc, hk.c_str(), static_cast<int>(hk.size()), &sz);
+        SelectObject(hdc, old);
+        ReleaseDC(gApp.hwnd, hdc);
+        int changeX = S(16) + S(14) + S(76) + sz.cx + S(18) + S(8);
+        SetWindowPos(gApp.btnHotkeySet, nullptr, changeX, S(526), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     InvalidateRect(gApp.chkHotkey, nullptr, FALSE);
 }
 
@@ -1650,7 +1667,7 @@ bool ReadPctEditText(HWND edit, int& out) {
 HWND CreatePctEdit(HWND parent, int id, int x, int y, int w, int h, int initial) {
     HWND e = CreateWindowExA(
         0, "EDIT", "",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_MULTILINE | ES_AUTOHSCROLL,
         x, y, w, h, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
         GetModuleHandleA(nullptr), nullptr);
     SendMessageA(e, WM_SETFONT, reinterpret_cast<WPARAM>(gApp.fontUiBold), TRUE);
@@ -1684,6 +1701,355 @@ std::string CurrentExePath() {
     char buf[MAX_PATH * 2]{};
     DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH * 2);
     return (n > 0) ? std::string(buf, n) : std::string();
+}
+
+void FillRoundedRect(HDC hdc, const RECT& rc, int radius, COLORREF fill, COLORREF border, int borderW);
+
+// -----------------------------------------------------------------------------
+// Start with Windows (HKCU Run key, same value the NSIS installer writes)
+// -----------------------------------------------------------------------------
+
+constexpr const char* kRunKeyPath = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr const char* kStartupApprovedPath =
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+constexpr const char* kRunValueName = "TM FFB ZERO";
+
+bool ReadStartWithWindows() {
+    HKEY key = nullptr;
+    bool present = false;
+    if (RegOpenKeyExA(HKEY_CURRENT_USER, kRunKeyPath, 0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
+        DWORD type = 0, size = 0;
+        if (RegQueryValueExA(key, kRunValueName, nullptr, &type, nullptr, &size) == ERROR_SUCCESS &&
+            (type == REG_SZ || type == REG_EXPAND_SZ) && size > 1) {
+            present = true;
+        }
+        RegCloseKey(key);
+    }
+    if (!present) return false;
+    // Task Manager's Startup tab disables an entry via StartupApproved (first byte odd = disabled).
+    if (RegOpenKeyExA(HKEY_CURRENT_USER, kStartupApprovedPath, 0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
+        BYTE data[16]{};
+        DWORD type = 0, size = sizeof(data);
+        if (RegQueryValueExA(key, kRunValueName, nullptr, &type, data, &size) == ERROR_SUCCESS &&
+            type == REG_BINARY && size >= 1 && (data[0] & 1)) {
+            present = false;
+        }
+        RegCloseKey(key);
+    }
+    return present;
+}
+
+bool WriteStartWithWindows(bool enable) {
+    if (enable) {
+        HKEY key = nullptr;
+        if (RegCreateKeyExA(HKEY_CURRENT_USER, kRunKeyPath, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) !=
+            ERROR_SUCCESS) {
+            return false;
+        }
+        std::string cmd = "\"" + CurrentExePath() + "\" --minimized";
+        LONG r = RegSetValueExA(key, kRunValueName, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
+                                static_cast<DWORD>(cmd.size() + 1));
+        RegCloseKey(key);
+        if (r != ERROR_SUCCESS) return false;
+        // Clear a Task Manager "Disabled" flag so the entry really starts at login.
+        if (RegOpenKeyExA(HKEY_CURRENT_USER, kStartupApprovedPath, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+            BYTE data[12] = {0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+            RegSetValueExA(key, kRunValueName, 0, REG_BINARY, data, sizeof(data));
+            RegCloseKey(key);
+        }
+        return true;
+    }
+    HKEY key = nullptr;
+    LONG r = RegOpenKeyExA(HKEY_CURRENT_USER, kRunKeyPath, 0, KEY_SET_VALUE, &key);
+    if (r == ERROR_FILE_NOT_FOUND) return true;
+    if (r != ERROR_SUCCESS) return false;
+    r = RegDeleteValueA(key, kRunValueName);
+    RegCloseKey(key);
+    if (r != ERROR_SUCCESS && r != ERROR_FILE_NOT_FOUND) return false;
+    if (RegOpenKeyExA(HKEY_CURRENT_USER, kStartupApprovedPath, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+        RegDeleteValueA(key, kRunValueName);
+        RegCloseKey(key);
+    }
+    return true;
+}
+
+void SyncStartWithWindows(bool logChange) {
+    bool now = ReadStartWithWindows();
+    if (now != gApp.startWithWindows) {
+        gApp.startWithWindows = now;
+        if (gApp.chkStartWin) InvalidateRect(gApp.chkStartWin, nullptr, FALSE);
+        if (logChange) {
+            AppendLog(std::string("Start with Windows is now ") + (now ? "ON" : "OFF") +
+                      " (changed outside the app, e.g. Setup or Task Manager).");
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// v2.3.0 dark input frames, dark dropdowns, slim custom sliders
+// -----------------------------------------------------------------------------
+
+constexpr COLORREF kColInputBg = RGB(11, 13, 17);
+
+void DrawInputFrame(HDC hdc, RECT rc, bool focused, COLORREF fill) {
+    FillRoundedRect(hdc, rc, S(6), fill, focused ? kColRed : kColBtnBorder, S(1));
+}
+
+// Draws a 1px dark frame on the parent around a borderless child control.
+void DrawChildFrame(HWND parent, HDC hdc, HWND child, int inflate, COLORREF fill) {
+    if (!child || !IsWindowVisible(child)) return;
+    RECT rc{};
+    GetWindowRect(child, &rc);
+    MapWindowPoints(nullptr, parent, reinterpret_cast<POINT*>(&rc), 2);
+    InflateRect(&rc, S(inflate), S(inflate));
+    DrawInputFrame(hdc, rc, GetFocus() == child, fill);
+}
+
+LRESULT CALLBACK DarkEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    switch (msg) {
+        case WM_NCCALCSIZE:
+            if (wp) {
+                auto* p = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
+                InflateRect(&p->rgrc[0], -S(5), -S(5));
+                return 0;
+            }
+            break;
+        case WM_NCPAINT: {
+            HDC hdc = GetWindowDC(hwnd);
+            if (hdc) {
+                RECT wr{};
+                GetWindowRect(hwnd, &wr);
+                OffsetRect(&wr, -wr.left, -wr.top);
+                bool pct = (GetWindowLongPtrA(hwnd, GWL_STYLE) & ES_CENTER) != 0;
+                FillRoundedRect(hdc, wr, S(6), pct ? RGB(14, 17, 23) : kColInputBg,
+                                GetFocus() == hwnd ? kColRed : kColBtnBorder, S(1));
+                ReleaseDC(hwnd, hdc);
+            }
+            return 0;
+        }
+        case WM_SETFOCUS:
+        case WM_KILLFOCUS: {
+            LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE);
+            return r;
+        }
+        default: break;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+void MakeDarkEdit(HWND edit, bool verticalCenter) {
+    if (!edit) return;
+    SetWindowSubclass(edit, DarkEditSubclassProc, 7, 0);
+    SetWindowPos(edit, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    if (verticalCenter) {
+        RECT cr{};
+        GetClientRect(edit, &cr);
+        HDC hdc = GetDC(edit);
+        HGDIOBJ old = SelectObject(hdc, reinterpret_cast<HFONT>(SendMessageA(edit, WM_GETFONT, 0, 0)));
+        TEXTMETRICA tm{};
+        GetTextMetricsA(hdc, &tm);
+        SelectObject(hdc, old);
+        ReleaseDC(edit, hdc);
+        int th = tm.tmHeight;
+        int top = std::max<int>(0, (cr.bottom - th) / 2);
+        RECT fr{0, top, cr.right, top + th + S(1)};
+        SendMessageA(edit, EM_SETRECT, 0, reinterpret_cast<LPARAM>(&fr));
+    }
+}
+
+void DrawDarkCombo(HWND hwnd, HDC hdc) {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    bool focused = (GetFocus() == hwnd) || (SendMessageA(hwnd, CB_GETDROPPEDSTATE, 0, 0) != 0);
+    bool enabled = IsWindowEnabled(hwnd) != FALSE;
+    FillRoundedRect(hdc, rc, S(6), kColInputBg, focused ? kColRed : kColBtnBorder, S(1));
+
+    int arrowW = S(26);
+    RECT textRc{rc.left + S(9), rc.top + S(1), rc.right - arrowW, rc.bottom - S(1)};
+    char buf[256]{};
+    int sel = static_cast<int>(SendMessageA(hwnd, CB_GETCURSEL, 0, 0));
+    COLORREF col = kColTextPrimary;
+    if (sel >= 0) {
+        SendMessageA(hwnd, CB_GETLBTEXT, static_cast<WPARAM>(sel), reinterpret_cast<LPARAM>(buf));
+    }
+    if (hwnd == gApp.comboDevice && gApp.devices.empty()) col = kColAmber;
+    if (!enabled) col = kColTextMuted;
+
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, col);
+    HGDIOBJ old = SelectObject(hdc, gApp.fontUi);
+    DrawTextA(hdc, buf, -1, &textRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+    // Dark arrow zone + silver chevron
+    int cx = rc.right - arrowW / 2 - S(1);
+    int cy = (rc.top + rc.bottom) / 2;
+    HPEN pen = CreatePen(PS_SOLID, std::max(1, S(2)), kColTextSilver);
+    HGDIOBJ op = SelectObject(hdc, pen);
+    MoveToEx(hdc, cx - S(4), cy - S(2), nullptr);
+    LineTo(hdc, cx, cy + S(2));
+    LineTo(hdc, cx + S(5), cy - S(3));
+    SelectObject(hdc, op);
+    DeleteObject(pen);
+    SelectObject(hdc, old);
+}
+
+LRESULT CALLBACK DarkComboSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    switch (msg) {
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            HDC mem = CreateCompatibleDC(hdc);
+            HBITMAP bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+            HGDIOBJ ob = SelectObject(mem, bmp);
+            DrawDarkCombo(hwnd, mem);
+            BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, ob);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_SETFOCUS:
+        case WM_KILLFOCUS:
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP: {
+            LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return r;
+        }
+        default: break;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+// Slim dark trackbar. Wine does not reliably deliver NM_CUSTOMDRAW for trackbars,
+// so the control is fully owner-painted in a subclass (works on Windows and Wine).
+std::map<HWND, bool> gSliderDragging;
+
+void PaintSlider(HWND tb, HDC hdc) {
+    RECT rc{};
+    GetClientRect(tb, &rc);
+    FillRect(hdc, &rc, gApp.brushCard);
+    RECT ch{};
+    SendMessageA(tb, TBM_GETCHANNELRECT, 0, reinterpret_cast<LPARAM>(&ch));
+    RECT th{};
+    SendMessageA(tb, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&th));
+    int cy = (rc.top + rc.bottom) / 2;
+    int t = std::max(2, S(4));
+    int half = S(6);
+    RECT track{ch.left + half, cy - t / 2, ch.right - half, cy - t / 2 + t};
+    if (track.right <= track.left) return;
+    FillRoundedRect(hdc, track, t, RGB(44, 51, 68), RGB(44, 51, 68), 1);
+    int thumbCx = (th.left + th.right) / 2;
+    thumbCx = std::clamp(thumbCx, static_cast<int>(track.left), static_cast<int>(track.right));
+    if (thumbCx > track.left + 1) {
+        RECT fill{track.left, track.top, thumbCx, track.bottom};
+        FillRoundedRect(hdc, fill, t, kColRed, kColRed, 1);
+    }
+    int w = S(12);
+    int h = S(18);
+    RECT body{thumbCx - w / 2, cy - h / 2, thumbCx - w / 2 + w, cy - h / 2 + h};
+    bool dragging = gSliderDragging[tb];
+    bool focused = (GetFocus() == tb);
+    FillRoundedRect(hdc, body, S(5), dragging ? RGB(255, 255, 255) : RGB(214, 222, 235),
+                    focused ? kColRed : RGB(120, 132, 154), S(1));
+}
+
+void SliderSetFromX(HWND tb, int x) {
+    RECT ch{};
+    SendMessageA(tb, TBM_GETCHANNELRECT, 0, reinterpret_cast<LPARAM>(&ch));
+    int half = S(6);
+    int left = ch.left + half;
+    int right = ch.right - half;
+    int mn = static_cast<int>(SendMessageA(tb, TBM_GETRANGEMIN, 0, 0));
+    int mx = static_cast<int>(SendMessageA(tb, TBM_GETRANGEMAX, 0, 0));
+    if (right <= left) return;
+    int pos = mn + MulDiv(std::clamp(x, left, right) - left, mx - mn, right - left);
+    SendMessageA(tb, TBM_SETPOS, TRUE, pos);
+    SendMessageA(GetParent(tb), WM_HSCROLL, MAKEWPARAM(SB_THUMBPOSITION, pos), reinterpret_cast<LPARAM>(tb));
+    InvalidateRect(tb, nullptr, FALSE);
+}
+
+LRESULT CALLBACK SliderSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    switch (msg) {
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            HDC mem = CreateCompatibleDC(hdc);
+            HBITMAP bmp = CreateCompatibleBitmap(hdc, std::max<LONG>(1, rc.right), std::max<LONG>(1, rc.bottom));
+            HGDIOBJ ob = SelectObject(mem, bmp);
+            PaintSlider(hwnd, mem);
+            BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, ob);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_LBUTTONDOWN:
+            SetFocus(hwnd);
+            gSliderDragging[hwnd] = true;
+            SetCapture(hwnd);
+            SliderSetFromX(hwnd, static_cast<int>(static_cast<short>(LOWORD(lp))));
+            return 0;
+        case WM_MOUSEMOVE:
+            if (gSliderDragging[hwnd]) SliderSetFromX(hwnd, static_cast<int>(static_cast<short>(LOWORD(lp))));
+            return 0;
+        case WM_LBUTTONUP:
+            if (gSliderDragging[hwnd]) {
+                gSliderDragging[hwnd] = false;
+                ReleaseCapture();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_CAPTURECHANGED:
+            gSliderDragging[hwnd] = false;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        case WM_KEYDOWN:
+        case WM_KEYUP:
+        case WM_MOUSEWHEEL:
+        case WM_SETFOCUS:
+        case WM_KILLFOCUS: {
+            LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return r;
+        }
+        default: break;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+void DrawHotkeyChip(HDC hdc, int x, int y, int h, int* outRight) {
+    std::string text = CurrentHotkeyText();
+    HGDIOBJ old = SelectObject(hdc, gApp.fontUiBold);
+    SIZE sz{};
+    GetTextExtentPoint32A(hdc, text.c_str(), static_cast<int>(text.size()), &sz);
+    int w = sz.cx + S(18);
+    RECT chip{x, y + (h - S(24)) / 2, x + w, y + (h - S(24)) / 2 + S(24)};
+    FillRoundedRect(hdc, chip, S(6), kColInputBg, kColBtnBorder, S(1));
+    // subtle bottom edge for a keycap feel
+    RECT lip{chip.left + S(3), chip.bottom - S(3), chip.right - S(3), chip.bottom - S(2)};
+    HBRUSH lb = CreateSolidBrush(RGB(40, 46, 61));
+    FillRect(hdc, &lip, lb);
+    DeleteObject(lb);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, gApp.cfg.hotkeyEnabled ? kColTextPrimary : kColTextMuted);
+    DrawTextA(hdc, text.c_str(), -1, &chip, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(hdc, old);
+    if (outRight) *outRight = chip.right;
 }
 
 DWORD WINAPI UpdateCheckThreadProc(LPVOID param) {
@@ -2146,7 +2512,7 @@ void FillRoundedRect(HDC hdc, const RECT& rc, int radius, COLORREF fill, COLORRE
 
 bool IsCheckboxControl(int id) {
     return id == IDC_CHK_TRAY || id == IDC_CHK_HOTKEY || id == IDC_CHK_AUTO_APPLY ||
-           id == IDC_PROF_ENABLE || id == IDC_PROF_AUTORESTORE;
+           id == IDC_CHK_START_WIN || id == IDC_PROF_ENABLE || id == IDC_PROF_AUTORESTORE;
 }
 
 bool GetCheckboxState(int id) {
@@ -2154,6 +2520,7 @@ bool GetCheckboxState(int id) {
         case IDC_CHK_TRAY:         return gApp.cfg.minimizeToTray;
         case IDC_CHK_HOTKEY:       return gApp.cfg.hotkeyEnabled;
         case IDC_CHK_AUTO_APPLY:   return gApp.cfg.autoApplyOnConnect;
+        case IDC_CHK_START_WIN:    return gApp.startWithWindows;
         case IDC_PROF_ENABLE:      return gApp.cfg.watcherEnabled;
         case IDC_PROF_AUTORESTORE: return gApp.cfg.watcherAutoRestore;
         default: return false;
@@ -2217,7 +2584,7 @@ void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
     bool hasLeftAccent = false;
     COLORREF accentCol = kColRed;
 
-    if (id == IDC_BTN_RAWHID || id == IDC_PROF_SAVE_PRESET) {
+    if (id == IDC_BTN_RAWHID || id == IDC_PROF_SAVE_PRESET || id == 4002 /* IDC_HK_SAVE */) {
         bg = pressed ? kColRedPress : (hovered ? kColRedHover : kColRed);
         border = pressed ? kColRedPress : RGB(255, 86, 78);
         font = (id == IDC_BTN_RAWHID) ? gApp.fontBtnPrimary : gApp.fontUiBold;
@@ -2263,12 +2630,12 @@ void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
         }
     }
 
-    if (focused && id != IDC_BTN_RAWHID && id != IDC_PROF_SAVE_PRESET) {
+    if (focused && id != IDC_BTN_RAWHID && id != IDC_PROF_SAVE_PRESET && id != 4002 /* IDC_HK_SAVE */) {
         border = kColRed;
     }
 
     FillRect(hdc, &rc, gApp.brushCard);
-    FillRoundedRect(hdc, rc, S(8), bg, border, S(1));
+    FillRoundedRect(hdc, rc, S(6), bg, border, S(1));
 
     if (hasLeftAccent) {
         RECT acc{rc.left + S(1), rc.top + S(6), rc.left + S(4), rc.bottom - S(6)};
@@ -2527,30 +2894,37 @@ void PaintMainWindow(HWND hwnd, HDC hdcScreen) {
     drawCard(pad, S(188), cardW, S(154), "FORCE FEEDBACK CONTROLS");
 
     // Card 3: Custom Strength (Raw HID)
-    drawCard(pad, S(352), cardW, S(88), "CUSTOM STRENGTH  (RAW HID 0x60)");
+    drawCard(pad, S(352), cardW, S(102), "CUSTOM STRENGTH  (RAW HID 0x60)");
     {
         SelectObject(hdc, gApp.fontUi);
         SetTextColor(hdc, kColTextSilver);
-        RECT lbl1{pad + S(14), S(380), pad + S(98), S(404)};
-        RECT lbl2{pad + S(14), S(408), pad + S(98), S(432)};
+        RECT lbl1{pad + S(14), S(382), pad + S(98), S(410)};
+        RECT lbl2{pad + S(14), S(416), pad + S(98), S(444)};
         DrawTextA(hdc, "FFB Gain", -1, &lbl1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         DrawTextA(hdc, "Auto-Center", -1, &lbl2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
         SelectObject(hdc, gApp.fontUiBold);
         SetTextColor(hdc, kColCyan);
-        int pctX = pad + cardW - S(196) + S(38);
-        RECT v1{pctX, S(380), pctX + S(14), S(404)};
-        RECT v2{pctX, S(408), pctX + S(14), S(432)};
+        int pctX = pad + cardW - S(198) + S(44) + S(4);
+        RECT v1{pctX, S(382), pctX + S(14), S(410)};
+        RECT v2{pctX, S(416), pctX + S(14), S(444)};
         DrawTextA(hdc, "%", -1, &v1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         DrawTextA(hdc, "%", -1, &v2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
 
-    // Card 4: Automation, Tray & Profiles
-    drawCard(pad, S(450), cardW, S(64), "AUTOMATION, TRAY & GAME PROFILES");
+    // Card 4: Automation & Startup (2x2 toggle grid + Game Profiles)
+    drawCard(pad, S(464), cardW, S(96), "AUTOMATION & STARTUP");
+    {
+        int innerX = pad + S(14);
+        int rowH = S(28);
+        int hkX = innerX + S(76);
+        int chipRight = hkX;
+        DrawHotkeyChip(hdc, hkX, S(524), rowH, &chipRight);
+    }
 
     // Card 5: Telemetry Log
     int footerH = S(32);
-    int logCardY = S(524);
+    int logCardY = S(570);
     int logCardH = H - footerH - logCardY - S(10);
     drawCard(pad, logCardY, cardW, logCardH, "TELEMETRY LOG");
 
@@ -2701,6 +3075,10 @@ void CreateTooltips(HWND hwnd) {
     AddTooltip(gApp.chkHotkey,
         "Registers the global hotkey (default Ctrl+Alt+F, change it with the CHANGE... button) to toggle between 0% FFB and Restored 100% FFB mid-game "
         "without alt-tabbing.");
+    AddTooltip(gApp.chkStartWin,
+        "Starts TM FFB ZERO minimized to the system tray when you sign in to Windows. "
+        "Uses the same HKCU Run entry as the Setup installer's \"Start with Windows\" option, "
+        "so this checkbox always reflects Setup and Task Manager's Startup tab.");
     AddTooltip(gApp.chkAutoApply,
         "Automatically applies 0% (or your Custom slider values if >0%) on app startup and whenever "
         "a Thrustmaster wheel is plugged in.");
@@ -2760,8 +3138,8 @@ void AddDialogTooltip(HWND tip, HWND tool, const char* text) {
 
 std::string FormatPresetRow(const GamePreset& gp) {
     std::ostringstream oss;
-    oss << gp.name << "   \x97   " << gp.exe
-        << "   \x97   FFB " << gp.gainPct << "%  |  AC " << gp.autocenterPct << "%  |  "
+    oss << gp.name << "   \x95   " << gp.exe
+        << "   \x95   FFB " << gp.gainPct << "%  |  AC " << gp.autocenterPct << "%  |  "
         << (gp.mode == 0 ? "Raw HID" : "DirectInput");
     return oss.str();
 }
@@ -2769,9 +3147,10 @@ std::string FormatPresetRow(const GamePreset& gp) {
 void PopulateProfilesList(int selectIdx = -1) {
     if (!gProfDlg.list) return;
     SendMessageA(gProfDlg.list, LB_RESETCONTENT, 0, 0);
-    for (const auto& gp : gApp.cfg.presets) {
-        std::string row = FormatPresetRow(gp);
-        SendMessageA(gProfDlg.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(row.c_str()));
+    for (size_t i = 0; i < gApp.cfg.presets.size(); ++i) {
+        std::string row = FormatPresetRow(gApp.cfg.presets[i]);
+        LRESULT at = SendMessageA(gProfDlg.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(row.c_str()));
+        if (at >= 0) SendMessageA(gProfDlg.list, LB_SETITEMDATA, static_cast<WPARAM>(at), static_cast<LPARAM>(i));
     }
     if (selectIdx >= 0 && selectIdx < static_cast<int>(gApp.cfg.presets.size())) {
         SendMessageA(gProfDlg.list, LB_SETCURSEL, static_cast<WPARAM>(selectIdx), 0);
@@ -2790,7 +3169,9 @@ void LoadPresetIntoEditor(int idx) {
     gProfDlg.editGain = gp.gainPct;
     gProfDlg.editAc = gp.autocenterPct;
     SendMessageA(gProfDlg.sliderGain, TBM_SETPOS, TRUE, gp.gainPct);
+    InvalidateRect(gProfDlg.sliderGain, nullptr, FALSE);
     SendMessageA(gProfDlg.sliderAc, TBM_SETPOS, TRUE, gp.autocenterPct);
+    InvalidateRect(gProfDlg.sliderAc, nullptr, FALSE);
     gProfDlg.updatingControls = true;
     SetPctEditText(gProfDlg.editGainBox, gp.gainPct);
     SetPctEditText(gProfDlg.editAcBox, gp.autocenterPct);
@@ -2837,6 +3218,52 @@ void DrawModeComboItem(const DRAWITEMSTRUCT* dis) {
     }
 }
 
+void DrawPresetListItem(const DRAWITEMSTRUCT* dis) {
+    if (!dis || dis->itemID == static_cast<UINT>(-1)) return;
+    HDC hdc = dis->hDC;
+    RECT rc = dis->rcItem;
+    bool selected = (dis->itemState & ODS_SELECTED) != 0;
+    HBRUSH bg = CreateSolidBrush(kColInputBg);
+    FillRect(hdc, &rc, bg);
+    DeleteObject(bg);
+    if (selected) {
+        RECT sel{rc.left + S(3), rc.top + S(1), rc.right - S(3), rc.bottom - S(1)};
+        FillRoundedRect(hdc, sel, S(5), RGB(44, 52, 70), RGB(44, 52, 70), 1);
+        RECT bar{sel.left, sel.top + S(3), sel.left + S(3), sel.bottom - S(3)};
+        HBRUSH rb = CreateSolidBrush(kColRed);
+        FillRect(hdc, &bar, rb);
+        DeleteObject(rb);
+    }
+    size_t idx = static_cast<size_t>(dis->itemData);
+    if (idx >= gApp.cfg.presets.size()) return;
+    const GamePreset& gp = gApp.cfg.presets[idx];
+    SetBkMode(hdc, TRANSPARENT);
+    HGDIOBJ old = SelectObject(hdc, selected ? gApp.fontUiBold : gApp.fontUi);
+    int x = rc.left + S(12);
+    int y = rc.top;
+    auto put = [&](const std::string& t, COLORREF c) {
+        SetTextColor(hdc, c);
+        RECT tr{x, y, rc.right - S(6), rc.bottom};
+        DrawTextA(hdc, t.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SIZE sz{};
+        GetTextExtentPoint32A(hdc, t.c_str(), static_cast<int>(t.size()), &sz);
+        x += sz.cx;
+    };
+    const std::string sep = "   \x95   ";
+    put(gp.name, kColTextPrimary);
+    put(sep, kColTextMuted);
+    put(gp.exe, kColTextSilver);
+    put(sep, kColTextMuted);
+    put("FFB " + std::to_string(gp.gainPct) + "%", kColCyan);
+    put("  |  AC " + std::to_string(gp.autocenterPct) + "%", kColCyan);
+    put("  |  ", kColTextMuted);
+    put(gp.mode == 0 ? "Raw HID" : "DirectInput", kColTextSilver);
+    SelectObject(hdc, old);
+    if ((dis->itemState & ODS_FOCUS) && (dis->itemState & ODS_SELECTED)) {
+        // selection already highlighted
+    }
+}
+
 LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
@@ -2859,22 +3286,23 @@ LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // Top card: Watcher toggles + Scan Steam + Scan Folder
             gProfDlg.chkEnable = CreateOwnerBtn(
                 hwnd, "Enable Game Watcher (2s)", IDC_PROF_ENABLE,
-                innerX, S(26), S(186), S(24));
+                innerX, S(25), S(186), S(28));
             gProfDlg.chkRestore = CreateOwnerBtn(
                 hwnd, "Auto-restore on exit", IDC_PROF_AUTORESTORE,
-                innerX + S(194), S(26), S(156), S(24));
+                innerX + S(194), S(25), S(156), S(28));
             gProfDlg.btnScanSteam = CreateOwnerBtn(
                 hwnd, "SCAN STEAM", IDC_PROF_SCAN_STEAM,
-                innerX + innerW - S(246), S(22), S(116), S(30));
+                innerX + innerW - S(246), S(24), S(116), S(30));
             gProfDlg.btnScanFolder = CreateOwnerBtn(
                 hwnd, "SCAN FOLDER...", IDC_PROF_SCAN_FOLDER,
-                innerX + innerW - S(122), S(22), S(122), S(30));
+                innerX + innerW - S(122), S(24), S(122), S(30));
 
             // Middle card: Preset List
             gProfDlg.list = CreateWindowExA(
-                WS_EX_CLIENTEDGE, "LISTBOX", "",
-                WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY,
-                innerX, S(104), innerW, S(158),
+                0, "LISTBOX", "",
+                WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY |
+                    LBS_OWNERDRAWFIXED,
+                innerX + S(1), S(105), innerW - S(2), S(156),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROF_LIST)),
                 GetModuleHandleA(nullptr), nullptr);
             SendMessageA(gProfDlg.list, WM_SETFONT, reinterpret_cast<WPARAM>(gApp.fontUi), TRUE);
@@ -2885,51 +3313,59 @@ LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int nameW = (innerW - browseW - gap * 2) / 2;
             int exeW = innerW - nameW - browseW - gap * 2;
             gProfDlg.editName = CreateWindowExA(
-                WS_EX_CLIENTEDGE, "EDIT", "",
+                0, "EDIT", "",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                innerX, S(314), nameW, S(26),
+                innerX, S(313), nameW, S(28),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROF_NAME)),
                 GetModuleHandleA(nullptr), nullptr);
             SendMessageA(gProfDlg.editName, WM_SETFONT, reinterpret_cast<WPARAM>(gApp.fontUi), TRUE);
             SendMessageA(gProfDlg.editName, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Game Name (e.g. Parking Simulator)"));
 
             gProfDlg.editExe = CreateWindowExA(
-                WS_EX_CLIENTEDGE, "EDIT", "",
+                0, "EDIT", "",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                innerX + nameW + gap, S(314), exeW, S(26),
+                innerX + nameW + gap, S(313), exeW, S(28),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROF_EXE)),
                 GetModuleHandleA(nullptr), nullptr);
             SendMessageA(gProfDlg.editExe, WM_SETFONT, reinterpret_cast<WPARAM>(gApp.fontUi), TRUE);
             SendMessageA(gProfDlg.editExe, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Game .exe (e.g. ParkingSimulator.exe)"));
+            MakeDarkEdit(gProfDlg.editName, false);
+            MakeDarkEdit(gProfDlg.editExe, false);
 
             gProfDlg.btnBrowse = CreateOwnerBtn(
                 hwnd, "BROWSE...", IDC_PROF_BROWSE,
-                innerX + innerW - browseW, S(314), browseW, S(26));
+                innerX + innerW - browseW, S(313), browseW, S(28));
 
             // Sliders row (side-by-side: Gain on left, Auto-Center on right)
             int halfW = (innerW - S(16)) / 2;
-            int slW = halfW - S(132);
+            int slW = halfW - S(144);
             gProfDlg.sliderGain = CreateWindowExA(
                 0, TRACKBAR_CLASSA, "",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
-                innerX + S(74), S(356), slW, S(24),
+                innerX + S(74), S(354), slW, S(28),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROF_SLIDER_GAIN)),
                 GetModuleHandleA(nullptr), nullptr);
             SendMessageA(gProfDlg.sliderGain, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+            SetWindowSubclass(gProfDlg.sliderGain, SliderSubclassProc, 9, 0);
             SendMessageA(gProfDlg.sliderGain, TBM_SETPOS, TRUE, 0);
+            InvalidateRect(gProfDlg.sliderGain, nullptr, FALSE);
 
             int rightX = innerX + halfW + S(16);
             gProfDlg.sliderAc = CreateWindowExA(
                 0, TRACKBAR_CLASSA, "",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
-                rightX + S(82), S(356), slW, S(24),
+                rightX + S(82), S(354), slW, S(28),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROF_SLIDER_AC)),
                 GetModuleHandleA(nullptr), nullptr);
             SendMessageA(gProfDlg.sliderAc, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+            SetWindowSubclass(gProfDlg.sliderAc, SliderSubclassProc, 9, 0);
             SendMessageA(gProfDlg.sliderAc, TBM_SETPOS, TRUE, 0);
+            InvalidateRect(gProfDlg.sliderAc, nullptr, FALSE);
 
-            gProfDlg.editGainBox = CreatePctEdit(hwnd, IDC_PROF_EDIT_GAIN, innerX + halfW - S(54), S(356), S(38), S(23), gProfDlg.editGain);
-            gProfDlg.editAcBox = CreatePctEdit(hwnd, IDC_PROF_EDIT_AC, innerX + innerW - S(54), S(356), S(38), S(23), gProfDlg.editAc);
+            gProfDlg.editGainBox = CreatePctEdit(hwnd, IDC_PROF_EDIT_GAIN, innerX + halfW - S(62), S(354), S(44), S(28), gProfDlg.editGain);
+            gProfDlg.editAcBox = CreatePctEdit(hwnd, IDC_PROF_EDIT_AC, innerX + innerW - S(62), S(354), S(44), S(28), gProfDlg.editAc);
+            MakeDarkEdit(gProfDlg.editGainBox, true);
+            MakeDarkEdit(gProfDlg.editAcBox, true);
 
             // Mode dropdown + Action buttons row
             int modeW = S(168);
@@ -2940,21 +3376,22 @@ LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROF_MODE)),
                 GetModuleHandleA(nullptr), nullptr);
             SendMessageA(gProfDlg.comboMode, WM_SETFONT, reinterpret_cast<WPARAM>(gApp.fontUi), TRUE);
-            SendMessageA(gProfDlg.comboMode, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(24));
+            SendMessageA(gProfDlg.comboMode, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(22));
             SendMessageA(gProfDlg.comboMode, CB_SETITEMHEIGHT, 0, S(24));
+            SetWindowSubclass(gProfDlg.comboMode, DarkComboSubclassProc, 8, 0);
             SendMessageA(gProfDlg.comboMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Raw HID (0x60)"));
             SendMessageA(gProfDlg.comboMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("DirectInput One-Shot"));
             SendMessageA(gProfDlg.comboMode, CB_SETCURSEL, 0, 0);
 
-            int bSaveW = S(116), bTestW = S(92), bRemW = S(86), bCloseW = S(84);
+            int bSaveW = S(104), bTestW = S(96), bRemW = S(96), bCloseW = S(96);
             int bx = innerX + innerW - (bSaveW + bTestW + bRemW + bCloseW + gap * 3);
-            gProfDlg.btnSave = CreateOwnerBtn(hwnd, "SAVE / ADD", IDC_PROF_SAVE_PRESET, bx, S(396), bSaveW, S(30));
+            gProfDlg.btnSave = CreateOwnerBtn(hwnd, "SAVE / ADD", IDC_PROF_SAVE_PRESET, bx, S(395), bSaveW, S(30));
             bx += bSaveW + gap;
-            gProfDlg.btnTest = CreateOwnerBtn(hwnd, "TEST NOW", IDC_PROF_TEST, bx, S(396), bTestW, S(30));
+            gProfDlg.btnTest = CreateOwnerBtn(hwnd, "TEST NOW", IDC_PROF_TEST, bx, S(395), bTestW, S(30));
             bx += bTestW + gap;
-            gProfDlg.btnRemove = CreateOwnerBtn(hwnd, "REMOVE", IDC_PROF_REMOVE, bx, S(396), bRemW, S(30));
+            gProfDlg.btnRemove = CreateOwnerBtn(hwnd, "REMOVE", IDC_PROF_REMOVE, bx, S(395), bRemW, S(30));
             bx += bRemW + gap;
-            gProfDlg.btnClose = CreateOwnerBtn(hwnd, "CLOSE", IDC_PROF_CLOSE, bx, S(396), bCloseW, S(30));
+            gProfDlg.btnClose = CreateOwnerBtn(hwnd, "CLOSE", IDC_PROF_CLOSE, bx, S(395), bCloseW, S(30));
 
             if (!gApp.cfg.presets.empty()) LoadPresetIntoEditor(0);
 
@@ -3028,19 +3465,22 @@ LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetTextColor(hdc, kColTextSilver);
             int halfW = (innerW - S(16)) / 2;
             int rightX = innerX + halfW + S(16);
-            RECT lg{innerX, S(356), innerX + S(72), S(380)};
-            RECT la{rightX, S(356), rightX + S(80), S(380)};
-            RECT lm{innerX, S(396), innerX + S(46), S(424)};
+            RECT lg{innerX, S(354), innerX + S(72), S(382)};
+            RECT la{rightX, S(354), rightX + S(80), S(382)};
+            RECT lm{innerX, S(395), innerX + S(46), S(425)};
             DrawTextA(hdc, "FFB Gain", -1, &lg, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             DrawTextA(hdc, "Auto-Center", -1, &la, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             DrawTextA(hdc, "Mode", -1, &lm, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
             SelectObject(hdc, gApp.fontUiBold);
             SetTextColor(hdc, kColCyan);
-            RECT vg{innerX + halfW - S(14), S(356), innerX + halfW, S(380)};
-            RECT va{innerX + innerW - S(14), S(356), innerX + innerW, S(380)};
+            RECT vg{innerX + halfW - S(14), S(354), innerX + halfW, S(382)};
+            RECT va{innerX + innerW - S(14), S(354), innerX + innerW, S(382)};
             DrawTextA(hdc, "%", -1, &vg, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             DrawTextA(hdc, "%", -1, &va, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            // Dark 1px frame around the borderless preset list
+            DrawChildFrame(hwnd, hdc, gProfDlg.list, 1, kColInputBg);
 
             // Status banner at bottom
             RECT sb{pad, H - S(34), pad + cardW, H - S(10)};
@@ -3053,9 +3493,16 @@ LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        case WM_MEASUREITEM: {
+            auto* mis = reinterpret_cast<MEASUREITEMSTRUCT*>(lp);
+            if (mis->CtlType == ODT_LISTBOX) { mis->itemHeight = static_cast<UINT>(S(24)); return TRUE; }
+            break;
+        }
+
         case WM_DRAWITEM: {
             auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
             if (dis->CtlType == ODT_COMBOBOX) { DrawModeComboItem(dis); return TRUE; }
+            if (dis->CtlType == ODT_LISTBOX) { DrawPresetListItem(dis); return TRUE; }
             DrawOwnerButton(dis);
             return TRUE;
         }
@@ -3119,6 +3566,7 @@ LRESULT CALLBACK ProfilesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         val = c;
                         gProfDlg.updatingControls = true;
                         SendMessageA(slider, TBM_SETPOS, TRUE, c);
+                        InvalidateRect(slider, nullptr, FALSE);
                         if (c != v) SetPctEditText(edit, c);
                         gProfDlg.updatingControls = false;
                     }
@@ -3372,9 +3820,9 @@ LRESULT CALLBACK HotkeyDlgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             gHkDlg.hint = "Press the new key combination now (e.g. Ctrl+Shift+K or F9). Esc cancels.";
             TryEnableDarkTitleBar(hwnd);
             int y = S(196);
-            gHkDlg.btnReset = CreateOwnerBtn(hwnd, "RESET DEFAULT", IDC_HK_RESET, S(20), y, S(140), S(32));
-            gHkDlg.btnSave = CreateOwnerBtn(hwnd, "SAVE", IDC_HK_SAVE, S(246), y, S(96), S(32));
-            gHkDlg.btnCancel = CreateOwnerBtn(hwnd, "CANCEL", IDC_HK_CANCEL, S(352), y, S(96), S(32));
+            gHkDlg.btnReset = CreateOwnerBtn(hwnd, "RESET DEFAULT", IDC_HK_RESET, S(20), y, S(140), S(30));
+            gHkDlg.btnSave = CreateOwnerBtn(hwnd, "SAVE", IDC_HK_SAVE, S(246), y, S(96), S(30));
+            gHkDlg.btnCancel = CreateOwnerBtn(hwnd, "CANCEL", IDC_HK_CANCEL, S(352), y, S(96), S(30));
             SetWindowSubclass(gHkDlg.btnReset, HotkeyDlgButtonSubclassProc, 1, 0);
             SetWindowSubclass(gHkDlg.btnSave, HotkeyDlgButtonSubclassProc, 1, 0);
             SetWindowSubclass(gHkDlg.btnCancel, HotkeyDlgButtonSubclassProc, 1, 0);
@@ -3611,12 +4059,13 @@ void CreateChildControls(HWND hwnd) {
         hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_COMBO_DEVICE)),
         GetModuleHandleA(nullptr), nullptr);
     SendMessageA(gApp.comboDevice, WM_SETFONT, reinterpret_cast<WPARAM>(gApp.fontUi), TRUE);
-    SendMessageA(gApp.comboDevice, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(24));
+    SendMessageA(gApp.comboDevice, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(22));
     SendMessageA(gApp.comboDevice, CB_SETITEMHEIGHT, 0, S(24));
+    SetWindowSubclass(gApp.comboDevice, DarkComboSubclassProc, 8, 0);
 
     gApp.btnRescan = CreateOwnerBtn(
         hwnd, "RESCAN", IDC_BTN_RESCAN,
-        innerX + innerW - rescanW, S(122), rescanW, S(30));
+        innerX + innerW - rescanW, S(122), rescanW, S(28));
 
     // Card 2: Force Feedback Controls
     int btnY1 = S(218);
@@ -3627,7 +4076,7 @@ void CreateChildControls(HWND hwnd) {
 
     int halfW = (innerW - gap) / 2;
     int btnY2 = btnY1 + btnH1 + S(8);
-    int btnH2 = S(32);
+    int btnH2 = S(30);
     gApp.btnDiOnce = CreateOwnerBtn(
         hwnd, "KILL FFB \x97 DIRECTINPUT ONE-SHOT", IDC_BTN_DI_ONCE,
         innerX, btnY2, halfW, btnH2);
@@ -3647,70 +4096,86 @@ void CreateChildControls(HWND hwnd) {
         hwnd, "REPORT ISSUE", IDC_BTN_REPORT,
         innerX + (thirdW + gap) * 2, btnY3, innerW - (thirdW + gap) * 2, btnH2);
 
-    // Card 3: Custom Strength Sliders + Apply Custom
+    // Card 3: Custom Strength Sliders + Apply Custom (28px rows)
     int sliderX = pad + S(104);
     int applyW = S(132);
-    int valW = S(54);
-    int sliderW = cardW - S(104) - valW - applyW - S(30);
+    int pctW = S(44);
+    int pctEditX = pad + cardW - S(198);
+    int sliderW = pctEditX - S(10) - sliderX;
 
     gApp.sliderGain = CreateWindowExA(
         0, TRACKBAR_CLASSA, "",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
-        sliderX, S(380), sliderW, S(24),
+        sliderX, S(382), sliderW, S(28),
         hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SLIDER_GAIN)),
         GetModuleHandleA(nullptr), nullptr);
     SendMessageA(gApp.sliderGain, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+    SetWindowSubclass(gApp.sliderGain, SliderSubclassProc, 9, 0);
     SendMessageA(gApp.sliderGain, TBM_SETPOS, TRUE, gApp.cfg.customGain);
+    InvalidateRect(gApp.sliderGain, nullptr, FALSE);
 
     gApp.sliderAutocenter = CreateWindowExA(
         0, TRACKBAR_CLASSA, "",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
-        sliderX, S(408), sliderW, S(24),
+        sliderX, S(416), sliderW, S(28),
         hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SLIDER_AUTOCENTER)),
         GetModuleHandleA(nullptr), nullptr);
     SendMessageA(gApp.sliderAutocenter, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+    SetWindowSubclass(gApp.sliderAutocenter, SliderSubclassProc, 9, 0);
     SendMessageA(gApp.sliderAutocenter, TBM_SETPOS, TRUE, gApp.cfg.customAutocenter);
+    InvalidateRect(gApp.sliderAutocenter, nullptr, FALSE);
 
-    {
-        int pctEditX = pad + cardW - S(196);
-        gApp.editGainPct = CreatePctEdit(hwnd, IDC_EDIT_GAIN_PCT, pctEditX, S(381), S(36), S(22), gApp.cfg.customGain);
-        gApp.editAcPct = CreatePctEdit(hwnd, IDC_EDIT_AC_PCT, pctEditX, S(409), S(36), S(22), gApp.cfg.customAutocenter);
-    }
+    gApp.editGainPct = CreatePctEdit(hwnd, IDC_EDIT_GAIN_PCT, pctEditX, S(382), pctW, S(28), gApp.cfg.customGain);
+    gApp.editAcPct = CreatePctEdit(hwnd, IDC_EDIT_AC_PCT, pctEditX, S(416), pctW, S(28), gApp.cfg.customAutocenter);
+    MakeDarkEdit(gApp.editGainPct, true);
+    MakeDarkEdit(gApp.editAcPct, true);
 
+    // APPLY CUSTOM: 30px tall, vertically centered between the two 28px rows.
     gApp.btnApplyCustom = CreateOwnerBtn(
         hwnd, "APPLY CUSTOM", IDC_BTN_APPLY_CUSTOM,
-        pad + cardW - S(14) - applyW, S(382), applyW, S(48));
+        pad + cardW - S(14) - applyW, S(398), applyW, S(30));
 
-    // Card 4: Automation, Tray & Game Profiles
-    int profW = S(146);
-    int chkAreaW = innerW - profW - S(12);
-    int c1W = S(124);
-    int c2W = S(146);
-    int hkBtnW = S(70);
-    int c3W = chkAreaW - c1W - c2W - hkBtnW - S(6);
-    int chkY = S(480);
-    gApp.chkTray = CreateOwnerBtn(hwnd, "Minimize to tray", IDC_CHK_TRAY, innerX, chkY, c1W, S(24));
-    gApp.chkHotkey = CreateOwnerBtn(hwnd, "Hotkey (Ctrl+Alt+F)", IDC_CHK_HOTKEY, innerX + c1W, chkY, c2W, S(24));
-    gApp.btnHotkeySet = CreateOwnerBtn(hwnd, "CHANGE...", IDC_BTN_HOTKEY_SET, innerX + c1W + c2W, chkY - S(1), hkBtnW, S(24));
-    gApp.chkAutoApply = CreateOwnerBtn(hwnd, "Auto-apply on start/plug", IDC_CHK_AUTO_APPLY, innerX + c1W + c2W + hkBtnW + S(6), chkY, c3W, S(24));
+    // Card 4: Automation & Startup - 2x2 toggle grid + Game Profiles
+    int profW = S(150);
+    int col2X = innerX + S(236);
+    int row1Y = S(492);
+    int row2Y = S(524);
+    int rowH = S(28);
+    gApp.chkTray = CreateOwnerBtn(hwnd, "Minimize to tray", IDC_CHK_TRAY, innerX, row1Y, S(220), rowH);
+    gApp.chkStartWin = CreateOwnerBtn(hwnd, "Start with Windows", IDC_CHK_START_WIN, col2X, row1Y, S(200), rowH);
+    gApp.startWithWindows = ReadStartWithWindows();
+    gApp.chkHotkey = CreateOwnerBtn(hwnd, "Hotkey", IDC_CHK_HOTKEY, innerX, row2Y, S(74), rowH);
     UpdateHotkeyCheckboxLabel();
+    {
+        HDC hdc = GetDC(hwnd);
+        HGDIOBJ old = SelectObject(hdc, gApp.fontUiBold);
+        std::string hk = CurrentHotkeyText();
+        SIZE sz{};
+        GetTextExtentPoint32A(hdc, hk.c_str(), static_cast<int>(hk.size()), &sz);
+        SelectObject(hdc, old);
+        ReleaseDC(hwnd, hdc);
+        int chipW = sz.cx + S(18);
+        int changeX = innerX + S(76) + chipW + S(8);
+        gApp.btnHotkeySet = CreateOwnerBtn(hwnd, "CHANGE...", IDC_BTN_HOTKEY_SET, changeX, row2Y + S(2), S(78), S(24));
+    }
+    gApp.chkAutoApply = CreateOwnerBtn(hwnd, "Auto-apply on start/plug", IDC_CHK_AUTO_APPLY, col2X, row2Y, S(200), rowH);
     gApp.btnProfiles = CreateOwnerBtn(
         hwnd, "GAME PROFILES...", IDC_BTN_PROFILES,
-        innerX + innerW - profW, S(477), profW, S(28));
+        innerX + innerW - profW, row1Y + (row2Y + rowH - row1Y - S(30)) / 2, profW, S(30));
     UpdateProfilesButtonLabel();
 
     // Card 5: Telemetry Log
     int footerH = S(32);
-    int logCardY = S(524);
+    int logCardY = S(570);
     int logCardH = H - footerH - logCardY - S(10);
 
     gApp.btnClear = CreateOwnerBtn(
         hwnd, "CLEAR", IDC_BTN_CLEAR,
-        pad + cardW - S(72), logCardY + S(8), S(58), S(20));
+        pad + cardW - S(14) - S(64), logCardY + S(6), S(64), S(24));
 
     gApp.btnCheckUpdates = CreateOwnerBtn(
         hwnd, "CHECK UPDATES", IDC_BTN_CHECK_UPDATES,
-        pad + cardW - S(72) - S(8) - S(126), logCardY + S(8), S(126), S(20));
+        pad + cardW - S(14) - S(64) - S(8) - S(130), logCardY + S(6), S(130), S(24));
     UpdateCheckButtonLabel();
 
     gApp.editLog = CreateWindowExA(
@@ -3794,6 +4259,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        case WM_SHOWWINDOW:
+            if (wp) SyncStartWithWindows(true);
+            break;
+
+        case WM_ACTIVATE:
+            if (LOWORD(wp) != WA_INACTIVE) SyncStartWithWindows(true);
+            break;
+
         case WM_DRAWITEM: {
             auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
             if (dis->CtlType == ODT_BUTTON) { DrawOwnerButton(dis); return TRUE; }
@@ -3836,7 +4309,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 gApp.updatingControls = true;
                 SetPctEditText(gApp.editGainPct, gApp.cfg.customGain);
                 gApp.updatingControls = false;
-                RECT inv{S(480), S(376), S(590), S(408)};
+                RECT inv{S(470), S(376), S(600), S(412)};
                 InvalidateRect(hwnd, &inv, FALSE);
                 return 0;
             }
@@ -3845,7 +4318,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 gApp.updatingControls = true;
                 SetPctEditText(gApp.editAcPct, gApp.cfg.customAutocenter);
                 gApp.updatingControls = false;
-                RECT inv{S(480), S(404), S(590), S(436)};
+                RECT inv{S(470), S(410), S(600), S(446)};
                 InvalidateRect(hwnd, &inv, FALSE);
                 return 0;
             }
@@ -3929,6 +4402,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         val = c;
                         gApp.updatingControls = true;
                         SendMessageA(slider, TBM_SETPOS, TRUE, c);
+                        InvalidateRect(slider, nullptr, FALSE);
                         if (c != v) SetPctEditText(edit, c);
                         gApp.updatingControls = false;
                     }
@@ -3986,6 +4460,20 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         ApplyHotkeySetting(hwnd, true);
                         SaveConfig();
                         break;
+                    case IDC_CHK_START_WIN: {
+                        bool want = !ReadStartWithWindows();
+                        if (WriteStartWithWindows(want)) {
+                            gApp.startWithWindows = want;
+                            AppendLog(want
+                                ? "Start with Windows ENABLED (HKCU Run: \"" + CurrentExePath() + "\" --minimized)."
+                                : "Start with Windows DISABLED (removed HKCU Run entry \"TM FFB ZERO\").");
+                        } else {
+                            gApp.startWithWindows = ReadStartWithWindows();
+                            AppendLog("[!] Could not update the Start with Windows registry entry (HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run).");
+                        }
+                        InvalidateRect(gApp.chkStartWin, nullptr, FALSE);
+                        break;
+                    }
                     case IDC_CHK_AUTO_APPLY:
                         gApp.cfg.autoApplyOnConnect = !gApp.cfg.autoApplyOnConnect;
                         InvalidateRect(gApp.chkAutoApply, nullptr, FALSE);
@@ -4267,7 +4755,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
     if (hdc0) ReleaseDC(nullptr, hdc0);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    RECT rc{0, 0, S(720), S(696)};
+    RECT rc{0, 0, S(720), S(724)};
     AdjustWindowRectEx(&rc, style, FALSE, 0);
     int winW = rc.right - rc.left;
     int winH = rc.bottom - rc.top;
